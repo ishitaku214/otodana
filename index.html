@@ -10,13 +10,13 @@
   <link rel="icon" href="icon-192.png?v=40">
   <link rel="apple-touch-icon" href="icon-192.png?v=40">
   <link rel="manifest" href="manifest.webmanifest?v=40">
-  <link rel="stylesheet" href="style.css?v=70">
+  <link rel="stylesheet" href="style.css?v=77">
   <script src="storage.js?v=70" defer></script>
   <script src="artwork.js?v=50" defer></script>
   <script src="queue.js?v=67" defer></script>
-  <script src="download.js?v=59" defer></script>
+  <script src="download.js?v=77" defer></script>
   <script src="pc-transfer.js?v=71" defer></script>
-  <script src="app.js?v=72" defer></script>
+  <script src="app.js?v=77" defer></script>
 </head>
 <body data-view="library">
   <svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -53,7 +53,7 @@
           <button type="button" id="folder-back" hidden>‹ ライブラリ</button>
           <div class="library-title-row">
             <h1 id="library-title" tabindex="-1">ライブラリ</h1>
-            <span id="app-version" aria-label="バージョン72">v72</span>
+            <span id="app-version" aria-label="バージョン77">v77</span>
           </div>
           <div class="library-summary">
             <span id="track-count">0 曲</span>
@@ -257,11 +257,17 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="#ff0033"/><circle cx="12" cy="12" r="7" fill="none" stroke="white"/><path d="m10 8.5 5.5 3.5-5.5 3.5Z" fill="white"/></svg>
         </a>
       </div>
-      <button type="button" id="download-csv-button" class="action action-secondary">CSVを取り込む</button>
+      <button type="button" id="download-csv-button" class="action action-secondary" aria-haspopup="dialog" aria-controls="download-csv-guide">CSVを取り込む</button>
       <input type="file" id="download-csv-input" accept=".csv,text/csv" hidden>
     </div>
     <p id="download-csv-message" class="feedback download-list-message" role="status"></p>
     <p id="download-queue-message" class="feedback download-list-message" role="status"></p>
+    <div id="download-iphone-actions" hidden>
+      <p id="download-iphone-help" class="feedback">「iPhoneで取得」を押すとSW-DLTが開きます。形式・画質を選び、取得後は「ファイルに保存」を押してください。</p>
+      <label class="import action action-secondary">取得したファイルを選ぶ
+        <input id="download-import-picker" type="file" multiple aria-label="取得したファイルを選ぶ">
+      </label>
+    </div>
     <ol id="download-rows" aria-label="ダウンロード一覧"></ol>
     <template id="download-row-template">
       <li class="download-row download-grid">
@@ -295,6 +301,7 @@
             </div>
           </div>
         </div>
+        <a class="action action-secondary download-iphone-link" aria-describedby="download-iphone-help" hidden>iPhoneで取得</a>
         <div class="download-row-info" hidden>
           <span class="download-row-status"></span>
           <progress class="download-row-progress" max="100" hidden></progress>
@@ -326,6 +333,19 @@
     <progress id="download-progress" max="100" aria-label="保存の進み具合" hidden></progress>
     <p id="download-message" class="feedback" role="status"></p>
     <button type="button" id="download-cancel" class="action action-secondary" hidden>中止</button>
+  </dialog>
+
+  <dialog id="download-csv-guide" class="folder-dialog" aria-labelledby="download-csv-title">
+    <h2 id="download-csv-title">CSVの形式</h2>
+    <p class="feedback">A列にURL、B列に保存形式を入れます。URLだけを1行に1件ずつ並べたCSVも取り込めます。</p>
+    <pre class="download-csv-example"><code>URL,保存形式
+https://youtu.be/ABCDEFGHIJK,mp4
+https://youtu.be/LMNOPQRSTUV,mp3</code></pre>
+    <p class="feedback">動画は mp4、音声は mp3 または wav。形式を空欄にすると音棚が選びます。Excelでは「CSV UTF-8（コンマ区切り）」で保存してください。</p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" class="action action-text" autofocus>戻る</button>
+      <button type="button" id="download-csv-choose" class="action action-primary">CSVファイルを選ぶ</button>
+    </form>
   </dialog>
 
   <dialog id="pc-transfer-dialog" class="folder-dialog" aria-labelledby="pc-transfer-title">
@@ -361,7 +381,7 @@
     </div>
     <div id="pc-transfer-receiver" class="pc-transfer-panel">
       <label for="pc-transfer-input">送る端末に表示された転送コード</label>
-      <input id="pc-transfer-input" type="text" placeholder="例 a7k3" maxlength="16" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false">
+      <input id="pc-transfer-input" type="text" placeholder="例 abcd" maxlength="16" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false">
       <button type="button" class="pc-transfer-primary action action-primary" id="pc-transfer-connect" disabled>受け取りを開始</button>
     </div>
     <progress id="pc-transfer-progress" max="100" aria-label="転送の進み具合" hidden></progress>

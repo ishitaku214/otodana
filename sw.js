@@ -2,11 +2,11 @@
 
 const scope = self.registration.scope;
 const cachePrefix = `otodana:${scope}:`;
-const cacheName = `${cachePrefix}v72`;
+const cacheName = `${cachePrefix}v77`;
 const index = new URL("index.html", scope).href;
 const assets = [
-  "index.html", "style.css?v=70", "app.js?v=72", "queue.js?v=67", "storage.js?v=70", "artwork.js?v=50", "manifest.webmanifest?v=40",
-  "download.js?v=59", "pc-transfer.js?v=71",
+  "index.html", "style.css?v=77", "app.js?v=77", "queue.js?v=67", "storage.js?v=70", "artwork.js?v=50", "manifest.webmanifest?v=40",
+  "download.js?v=77", "pc-transfer.js?v=71",
   "icon-192.png?v=40", "icon-512.png?v=40",
 ].map((path) => new URL(path, scope).href);
 

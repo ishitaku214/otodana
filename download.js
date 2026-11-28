@@ -140,7 +140,9 @@ async function createDownloadRequest(connection, signal, showProgress) {
     }
     if (!response.ok && !expectedStatuses.includes(response.status)) {
       const details = await response.json().catch(() => ({}));
-      throw new Error(typeof details?.message === "string" ? details.message : "取得サーバーでエラーが発生しました。");
+      throw new Error(typeof details?.message === "string" ? details.message : "取得サーバーでエラーが発生しました。", {
+        cause: details?.code,
+      });
     }
     return response;
   };
@@ -208,7 +210,7 @@ async function downloadVideoPage(item, request, signal, showProgress) {
   try {
     for (;;) {
       const status = await (await request(job)).json();
-      if (status.state === "error") throw new Error(status.message || "動画を取得できませんでした。");
+      if (status.state === "error") throw new Error(status.message || "動画を取得できませんでした。", { cause: status.code });
       if (status.state === "ready") {
         showProgress("端末に転送しています…");
         const response = await request(job + "/file");
@@ -510,9 +512,13 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
   const template = find("download-row-template");
   const settingsButton = find("download-settings");
   const csvButton = find("download-csv-button");
+  const csvGuide = find("download-csv-guide");
   const csvInput = find("download-csv-input");
   const csvMessage = find("download-csv-message");
   const queueMessage = find("download-queue-message");
+  const iphoneActions = find("download-iphone-actions");
+  const onIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   const onWindows = location.origin === pcDownloadOrigin || /^Win/i.test(navigator.userAgentData?.platform ?? navigator.platform);
   const progress = find("download-progress");
   const estimatePanel = find("download-estimate");
@@ -588,6 +594,7 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       row.quality.setAttribute("aria-label", number + "件目の動画画質");
       row.audioFormat.setAttribute("aria-label", number + "件目の音声形式");
       row.clear.setAttribute("aria-label", number + "件目の登録をクリア");
+      row.shortcut.setAttribute("aria-label", number + "件目をiPhoneで取得");
       row.progress.setAttribute("aria-label", number + "件目の進み具合");
     });
   }
@@ -674,6 +681,7 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       status: query(".download-row-status"),
       progress: query(".download-row-progress"),
       clear: query(".download-clear"),
+      shortcut: query(".download-iphone-link"),
       previewUrl: null,
     };
     const group = "download-format-" + (++nextRowId);
@@ -800,12 +808,21 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
   function updateControls() {
     const locked = Boolean(job || approval || importing);
     const busy = Boolean(job || importing);
+    iphoneActions.hidden = !onIOS || locked;
     for (const element of [settingsButton, csvButton]) element.disabled = locked;
     for (const row of rows) {
       const editingFormat = !busy && (!approval || approval.items.some((item) => item.row === row) || approval.rejected.has(row));
       const audioOnly = row.mediaKind === "audio";
       row.input.disabled = locked;
       row.details.hidden = !row.detailsUrl;
+      row.shortcut.hidden = !onIOS || locked || !row.detailsUrl;
+      if (row.shortcut.hidden) {
+        row.shortcut.removeAttribute("href");
+      } else {
+        const shortcut = new URL("shortcuts://run-shortcut");
+        shortcut.search = new URLSearchParams({ name: "SW-DLT", input: "text", text: row.detailsUrl });
+        row.shortcut.href = shortcut.href;
+      }
       row.clear.hidden = !row.input.value.trim();
       for (const field of row.fields) field.disabled = busy;
       row.formatToggle.hidden = audioOnly;
@@ -837,8 +854,8 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
     message.textContent = text;
   }
 
-  function showEstimate(items, rejected, direct, excluded, folder) {
-    approval = { items, rejected, direct, excluded, folder };
+  function showEstimate(items, rejected, direct, excluded, folder, refusal) {
+    approval = { items, rejected, direct, excluded, folder, refusal };
     renderEstimateSummary();
   }
 
@@ -873,12 +890,15 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       const response = await request("/api/downloads/info", {
         method: "POST", body: { url: item.url }, expectedStatuses: [400, 404, 422, 429, 504],
       });
+      const info = await response.json().catch(() => null);
+      signal.throwIfAborted();
       if (response.ok) {
-        const info = await response.json().catch(() => null);
-        signal.throwIfAborted();
         applyDownloadInfo(row, info);
         updatePreview(row);
         persistRows();
+      } else if (info?.code === "forbidden") {
+        // The same source has refused the metadata request. A second request for its size or file uses the same route.
+        throw new Error(info.message || "配信元がこの取得サーバーからの通信を拒否しました。", { cause: info.code });
       }
       item.sourceChecked = true;
     }
@@ -999,6 +1019,7 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
 
   async function expandPlaylists(items, excluded, request, signal) {
     const expanded = [];
+    let refusal;
     for (const item of items) {
       signal.throwIfAborted();
       if (!item.playlist) {
@@ -1040,13 +1061,14 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       } catch (error) {
         setRowState(row, "error", signal.aborted ? "読み込みを中止しました。" : error.message);
         if (signal.aborted || error instanceof DownloadConnectionError) throw error;
+        if (error.cause === "forbidden") refusal ??= error.message;
         excluded++;
       }
     }
-    return { items: expanded, excluded };
+    return { items: expanded, excluded, refusal };
   }
 
-  async function checkBatch(items, direct, excluded, request, signal, folder) {
+  async function checkBatch(items, direct, excluded, request, signal, folder, refusal) {
     const eligible = [];
     const rejected = new Map();
     for (const [index, item] of items.entries()) {
@@ -1059,6 +1081,7 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
         await estimateItem(item, request, signal);
         eligible.push(item);
       } catch (error) {
+        if (error.cause === "forbidden") refusal ??= error.message;
         setRowState(row, "error", signal.aborted ? "容量確認を中止しました。" : error.message);
         if (signal.aborted || error instanceof DownloadConnectionError) throw error;
         rejected.set(row, item);
@@ -1066,15 +1089,16 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       }
     }
     if (!eligible.length) {
-      message.textContent = "容量を確認できる項目がありません。各行の表示を確認してください。";
+      message.textContent = refusal ? refusal + " 未保存のURLは一覧に残ります。"
+        : "容量を確認できる項目がありません。各行の表示を確認してください。";
       return;
     }
     if (direct) pcConnectedAt = Date.now();
     message.textContent = "";
-    showEstimate(eligible, rejected, direct, excluded, folder);
+    showEstimate(eligible, rejected, direct, excluded, folder, refusal);
   }
 
-  async function saveBatch(items, excluded, request, signal, folder) {
+  async function saveBatch(items, excluded, request, signal, folder, refusal) {
     let saved = 0;
     let failed = excluded;
     for (const [index, item] of items.entries()) {
@@ -1102,6 +1126,7 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
         numberRows();
         persistRows();
       } catch (error) {
+        if (error.cause === "forbidden") refusal ??= error.message;
         setRowState(row, "error", signal.aborted ? "保存を中止しました。" : error.message);
         if (signal.aborted || error instanceof DownloadConnectionError) throw error;
         failed++;
@@ -1110,7 +1135,8 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       }
     }
     const place = folder ? "「" + folder.name + "」" : "端末";
-    message.textContent = saved + "件を" + place + "に保存しました。" + (failed ? "未保存 " + failed + "件" : "");
+    message.textContent = !saved && refusal ? refusal + " 未保存のURLは一覧に残ります。"
+      : saved + "件を" + place + "に保存しました。" + (failed ? "未保存 " + failed + "件" : "");
   }
 
   async function runTask(operation) {
@@ -1183,7 +1209,11 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
     showOptions(false);
     more.focus();
   });
-  csvButton.addEventListener("click", () => csvInput.click());
+  csvButton.addEventListener("click", () => csvGuide.showModal());
+  find("download-csv-choose").addEventListener("click", () => {
+    csvGuide.close();
+    csvInput.click();
+  });
   csvInput.addEventListener("change", async () => {
     const file = csvInput.files[0];
     csvInput.value = "";
@@ -1233,21 +1263,22 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       const request = await requestFor(direct, signal, starting);
       const batch = await expandPlaylists(items, excluded, request, signal);
       if (!batch.items.length) {
-        message.textContent = "読み込める項目がありません。各行の表示を確認してください。";
-      } else if (skipEstimate) await saveBatch(batch.items, batch.excluded, request, signal, folder);
-      else await checkBatch(batch.items, direct, batch.excluded, request, signal, folder);
+        message.textContent = batch.refusal ? batch.refusal + " 未保存のURLは一覧に残ります。"
+          : "読み込める項目がありません。各行の表示を確認してください。";
+      } else if (skipEstimate) await saveBatch(batch.items, batch.excluded, request, signal, folder, batch.refusal);
+      else await checkBatch(batch.items, direct, batch.excluded, request, signal, folder, batch.refusal);
     });
   }
   start.addEventListener("click", () => startBatch(false));
   skip.addEventListener("click", () => startBatch(true));
   confirm.addEventListener("click", () => {
     if (!approval || approval.items.some((item) => item.needsEstimate)) return;
-    const { items, direct, excluded, folder } = approval;
+    const { items, direct, excluded, folder, refusal } = approval;
     approval = null;
     const starting = startPCHelper(direct);
     runTask(async (signal) => {
       const request = await requestFor(direct, signal, starting);
-      await saveBatch(items, excluded, request, signal, folder);
+      await saveBatch(items, excluded, request, signal, folder, refusal);
     });
   });
 

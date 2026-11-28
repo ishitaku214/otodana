@@ -29,6 +29,8 @@ const mediaFormats = {
   webm: "video/webm",
 };
 const picker = get("file-picker");
+const downloadImportPicker = get("download-import-picker");
+downloadImportPicker.accept = picker.accept;
 const importReview = get("import-review");
 const importReviewSave = get("import-review-save");
 const addTracks = get("add-tracks");
@@ -63,7 +65,8 @@ const miniVideo = get("mini-video");
 const miniVideoContext = miniVideo.getContext("2d");
 const videoPoster = get("video-poster");
 const libraryWaveform = createWaveform();
-queueVideoSlot.append(createWaveform());
+const queueWaveform = createWaveform();
+queueVideoSlot.append(queueWaveform);
 videoStage.append(createWaveform());
 const menu = get("track-menu");
 const menuActions = Array.from(menu.querySelectorAll(":scope > button"));
@@ -117,6 +120,7 @@ let artworkTrack = null;
 let artworkRequest = 0;
 let playRequest = 0;
 let backgroundAdvance = null;
+let playbackReturnFrame = 0;
 let menuTrack = null;
 let pendingDeletion = null;
 let deleting = false;
@@ -672,35 +676,44 @@ const cancelQueueGesture = bindQueueGestures(queueList, () => queuePanel, {
   remove: removeQueued,
 }, reducedMotion);
 
+const queueMediaMotion = { duration: 290, easing: "cubic-bezier(.22,.8,.24,1)", fill: "both" };
+
+function queueArtworkFrame(element, cover, waveform) {
+  const style = getComputedStyle(element);
+  return {
+    bounds: element.getBoundingClientRect(),
+    shadow: style.boxShadow,
+    radius: style.borderRadius,
+    coverOpacity: cover ? Number(getComputedStyle(cover).opacity) : Number(element === playerCover),
+    waveOpacity: waveform ? Number(getComputedStyle(waveform).opacity) : 0,
+  };
+}
+
 function animateQueueArtwork(from, visible) {
   const slot = visible ? queueVideoSlot : playerCover;
-  const destination = slot.getBoundingClientRect();
+  const to = queueArtworkFrame(slot);
   const stage = playerStage.getBoundingClientRect();
-  if (!from.width || !destination.width || !stage.width) return;
-  const top = visible ? destination.top - queuePanel.getBoundingClientRect().top : destination.top - stage.top;
-  const width = Math.max(from.width, destination.width);
-  const height = Math.max(from.height, destination.height);
-  const overlay = document.createElement("span");
+  if (!from.bounds.width || !to.bounds.width || !stage.width) return;
+  const overlay = document.createElement("div");
   overlay.className = "queue-artwork-motion";
   overlay.setAttribute("aria-hidden", "true");
-  if (!artwork.hidden) {
-    const image = new Image();
-    image.src = artwork.src;
-    image.alt = "";
-    overlay.append(image);
-  }
-  Object.assign(overlay.style, {
-    left: "0", top: "0", width: width + "px", height: height + "px",
-  });
+  const thumb = queueVideoSlot.cloneNode(true);
+  const cover = playerCover.cloneNode(true);
+  cover.removeAttribute("id");
+  thumb.querySelector("img").removeAttribute("id");
+  cover.querySelector("img").removeAttribute("id");
+  const waveform = thumb.querySelector(".track-waveform");
+  overlay.append(thumb, cover);
   playerStage.append(overlay);
   playerStage.setAttribute("data-artwork-transition", "");
-  const position = (rect, y) => ({
-    transform: `translate(${rect.left - stage.left}px, ${y}px) scale(${rect.width / width}, ${rect.height / height})`,
+  const frame = ({ bounds, shadow, radius }) => ({
+    left: bounds.left - stage.left + "px", top: bounds.top - stage.top + "px",
+    width: bounds.width + "px", height: bounds.height + "px", boxShadow: shadow, borderRadius: radius,
   });
-  const motion = overlay.animate([position(from, from.top - stage.top), position(destination, top)], {
-    duration: 290, easing: "cubic-bezier(.22,.8,.24,1)", fill: "both",
-  });
-  queueArtworkMotion = { overlay, motion };
+  const motion = overlay.animate([frame(from), frame(to)], queueMediaMotion);
+  const coverMotion = cover.animate([{ opacity: from.coverOpacity }, { opacity: to.coverOpacity }], queueMediaMotion);
+  const waveMotion = waveform.animate([{ opacity: from.waveOpacity }, { opacity: 0 }], { ...queueMediaMotion, duration: 130 });
+  queueArtworkMotion = { overlay, cover, waveform, motion, coverMotion, waveMotion };
   motion.finished.then(() => {
     if (queueArtworkMotion?.motion === motion) clearQueueArtworkMotion();
   }, () => {});
@@ -708,44 +721,46 @@ function animateQueueArtwork(from, visible) {
 
 function clearQueueArtworkMotion() {
   if (!queueArtworkMotion) return;
-  queueArtworkMotion.motion.cancel();
-  queueArtworkMotion.overlay.remove();
+  const { overlay, motion, coverMotion, waveMotion } = queueArtworkMotion;
+  for (const animation of [motion, coverMotion, waveMotion]) animation.cancel();
+  overlay.remove();
   queueArtworkMotion = null;
   playerStage.removeAttribute("data-artwork-transition");
 }
 
-function videoFrameBounds(element, centered) {
-  const bounds = element.getBoundingClientRect();
-  if (!video.videoWidth || !video.videoHeight) return bounds;
-  const scale = Math.min(bounds.width / video.videoWidth, bounds.height / video.videoHeight);
-  const width = video.videoWidth * scale;
-  const height = video.videoHeight * scale;
-  return new DOMRect(bounds.left + (bounds.width - width) / 2,
-    bounds.top + (centered ? (bounds.height - height) / 2 : 0), width, height);
+function queueVideoFrame() {
+  const box = getComputedStyle(videoStage);
+  const image = getComputedStyle(video);
+  return {
+    bounds: videoStage.getBoundingClientRect(), radius: box.borderRadius,
+    clip: box.clipPath === "none" ? "inset(0px)" : box.clipPath,
+    position: image.objectPosition, background: image.backgroundColor,
+  };
 }
 
 function clearQueueVideoMotion() {
   if (!queueVideoMotion) return;
-  queueVideoMotion.cancel();
+  for (const motion of queueVideoMotion) motion.cancel();
   queueVideoMotion = null;
   videoStage.removeAttribute("data-queue-motion");
 }
 
-function animateQueueVideo(from, visible) {
-  const to = videoFrameBounds(visible ? queueVideoSlot : videoSlot, visible);
-  if (!from.width || !from.height || !to.width || !to.height) return;
+function animateQueueVideo(from) {
+  const to = queueVideoFrame();
+  if (!from.bounds.width || !from.bounds.height || !to.bounds.width || !to.bounds.height) return;
   const stage = playerStage.getBoundingClientRect();
-  const position = (rect, radius) => ({
-    left: rect.left - stage.left + "px", top: rect.top - stage.top + "px",
-    width: rect.width + "px", height: rect.height + "px", borderRadius: radius,
+  const frame = ({ bounds, radius, clip }) => ({
+    left: bounds.left - stage.left + "px", top: bounds.top - stage.top + "px",
+    width: bounds.width + "px", height: bounds.height + "px", borderRadius: radius, clipPath: clip,
   });
+  const image = ({ position, background }) => ({ objectPosition: position, backgroundColor: background });
   videoStage.setAttribute("data-queue-motion", "");
-  const motion = videoStage.animate([
-    position(from, visible ? "0px" : "8px"), position(to, visible ? "8px" : "0px"),
-  ], { duration: 290, easing: "cubic-bezier(.22,.8,.24,1)", fill: "both" });
-  queueVideoMotion = motion;
+  const motion = videoStage.animate([frame(from), frame(to)], queueMediaMotion);
+  const animations = [motion, video.animate([image(from), image(to)], queueMediaMotion),
+    videoPoster.animate([{ objectPosition: from.position }, { objectPosition: to.position }], queueMediaMotion)];
+  queueVideoMotion = animations;
   motion.finished.then(() => {
-    if (queueVideoMotion !== motion) return;
+    if (queueVideoMotion !== animations) return;
     clearQueueVideoMotion();
     updateVideoLayout();
   }, () => {});
@@ -755,9 +770,10 @@ function showQueue(visible, animate = false) {
   const changing = animate && !reducedMotion.matches && player.dataset.queue !== String(visible);
   const videoPlaying = isVideo(current);
   const from = changing && !videoPlaying && current
-    ? (queueArtworkMotion?.overlay ?? (visible ? playerCover : queueVideoSlot)).getBoundingClientRect() : null;
+    ? queueArtworkFrame(queueArtworkMotion?.overlay ?? (visible ? playerCover : queueVideoSlot),
+      queueArtworkMotion?.cover, queueArtworkMotion?.waveform ?? (visible ? null : queueWaveform)) : null;
   const videoFrom = changing && videoPlaying && video.readyState >= 2 && !video.error && !media.ended
-    ? queueVideoMotion ? videoStage.getBoundingClientRect() : videoFrameBounds(video, !visible) : null;
+    ? queueVideoFrame() : null;
   clearQueueArtworkMotion();
   clearQueueVideoMotion();
   player.dataset.queue = String(visible);
@@ -772,9 +788,12 @@ function showQueue(visible, animate = false) {
     cancelQueueGesture();
     queueThumbnailObserver?.disconnect();
   }
-  scheduleVideoLayout();
   if (from) animateQueueArtwork(from, visible);
-  if (videoFrom) animateQueueVideo(videoFrom, visible);
+  if (videoFrom) {
+    cancelAnimationFrame(videoLayoutFrame);
+    updateVideoLayout();
+    animateQueueVideo(videoFrom);
+  } else scheduleVideoLayout();
 }
 
 function updateSelection() {
@@ -868,6 +887,7 @@ async function play() {
 function clearArtwork() {
   ++artworkRequest;
   document.body.removeAttribute("data-artwork-loading");
+  document.body.removeAttribute("data-playback-stale-cover");
   for (const image of [artwork, miniArtwork, queueArtwork, videoPoster]) {
     image.hidden = true;
     image.removeAttribute("src");
@@ -879,7 +899,7 @@ function clearArtwork() {
   updateMediaMetadata();
 }
 
-function setBackdrop(image) {
+function setBackdrop(image, track) {
   const previous = backdrop;
   backdrop = null;
   if (previous) {
@@ -895,6 +915,7 @@ function setBackdrop(image) {
   }
   const layer = new Image();
   layer.alt = "";
+  layer.track = track;
   layer.src = URL.createObjectURL(image);
   get("player-backdrop").append(layer);
   backdrop = layer;
@@ -1028,6 +1049,7 @@ async function showArtwork(track) {
     }
     if (previousUrl) URL.revokeObjectURL(previousUrl);
     document.body.removeAttribute("data-artwork-loading");
+    document.body.removeAttribute("data-playback-stale-cover");
     updateMediaMetadata();
     try {
       tintPlayer(image);
@@ -1035,7 +1057,7 @@ async function showArtwork(track) {
       // Artwork can still be shown when pixel access is restricted.
     }
     const softImage = await makeBackdrop(image).catch(() => null);
-    if (request === artworkRequest) setBackdrop(softImage);
+    if (request === artworkRequest) setBackdrop(softImage, track);
   } catch {
     if (request === artworkRequest) {
       updateTrackMetadata(track, null);
@@ -1155,6 +1177,42 @@ function resumeAudioOnReturn() {
     audio.load();
     play();
   }, 2500);
+}
+
+function hidePlaybackUntilReturn() {
+  cancelAnimationFrame(playbackReturnFrame);
+  playbackReturnFrame = 0;
+  if (current && !desktopPlayback) document.body.setAttribute("data-playback-restoring", "");
+  rememberPlayback();
+}
+
+function refreshPlaybackOnReturn() {
+  if (document.hidden) return;
+  resumeAudioOnReturn();
+  syncCompanionVideo();
+  updateTime();
+  if (playbackReturnFrame || !document.body.hasAttribute("data-playback-restoring")) return;
+
+  const deadline = performance.now() + 240;
+  function reveal(now) {
+    playbackReturnFrame = 0;
+    if (document.hidden) return;
+    if (media.ended && queue.hasNext) advanceAfterEnd();
+    if (current && media.readyState < HTMLMediaElement.HAVE_METADATA && !media.error && now < deadline) {
+      playbackReturnFrame = requestAnimationFrame(reveal);
+      return;
+    }
+    document.body.toggleAttribute("data-playback-stale-cover", Boolean(artworkTrack && artworkTrack !== current));
+    if (backdrop && backdrop.track !== current) backdrop.hidden = true;
+    updateSelection();
+    miniVideoTime = -Infinity;
+    cancelAnimationFrame(videoLayoutFrame);
+    updateVideoLayout();
+    document.body.removeAttribute("data-playback-restoring");
+    syncCompanionVideo();
+  }
+  // Let media callbacks queued during suspension update the track before the first reveal.
+  playbackReturnFrame = requestAnimationFrame(() => { playbackReturnFrame = requestAnimationFrame(reveal); });
 }
 
 function togglePlayback() {
@@ -2402,12 +2460,17 @@ async function filterLibrary() {
 }
 
 addTracks.addEventListener("click", () => addDialog.showModal());
-picker.addEventListener("change", async () => {
+picker.addEventListener("change", reviewSelectedFiles);
+downloadImportPicker.addEventListener("change", reviewSelectedFiles);
+
+async function reviewSelectedFiles(event) {
   const folder = activeFolder;
+  const input = event.currentTarget;
+  const fromDownload = input === downloadImportPicker;
   addDialog.close();
   const added = [];
   let invalid = 0;
-  for (const file of picker.files) {
+  for (const file of input.files) {
     const extension = /\.([a-z0-9]+)$/i.exec(file.name);
     const format = extension?.[1].toLowerCase();
     if (!Object.hasOwn(mediaFormats, format) || file.size === 0) {
@@ -2417,11 +2480,16 @@ picker.addEventListener("change", async () => {
     const title = file.name.slice(0, extension.index).trim() || file.name;
     added.push({ blob: file.slice(0, file.size, mediaFormats[format]), title, filename: file.name, addedAt: Date.now(), format, folder });
   }
-  picker.value = "";
+  input.value = "";
   if (!added.length) {
-    if (invalid) tellLibrary("対応する音楽・動画ファイルを選んでください。");
+    if (invalid) {
+      const message = "対応する音楽・動画ファイルを選んでください。";
+      if (fromDownload) get("download-message").textContent = message;
+      else tellLibrary(message);
+    }
     return;
   }
+  if (fromDownload) get("download-dialog").close();
   const review = { added, invalid, urls: new Map(), rows: [], reading: true, coverReads: 0 };
   pendingImport = review;
   const list = get("import-review-list");
@@ -2463,7 +2531,7 @@ picker.addEventListener("change", async () => {
   feedback.textContent = invalid ? invalid + "件は対応するファイル形式ではありません。" : "";
   review.reading = false;
   importReviewSave.disabled = review.coverReads > 0;
-});
+}
 
 function showImportCover(review, row, cover) {
   const previous = review.urls.get(row);
@@ -3521,11 +3589,12 @@ onActiveMedia("error", () => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  syncCompanionVideo();
-  if (document.hidden) rememberPlayback();
-  else resumeAudioOnReturn();
+  if (document.hidden) {
+    hidePlaybackUntilReturn();
+    syncCompanionVideo();
+  } else refreshPlaybackOnReturn();
 });
-window.addEventListener("pageshow", (event) => { if (event.persisted) resumeAudioOnReturn(); });
+window.addEventListener("pageshow", (event) => { if (event.persisted) refreshPlaybackOnReturn(); });
 if (!desktopPlayback && navigator.audioSession) {
   const audioSession = navigator.audioSession;
   audioSession.type = "playback";
@@ -3533,7 +3602,7 @@ if (!desktopPlayback && navigator.audioSession) {
     if (current && audioSession.state === "interrupted") pause();
   });
 }
-window.addEventListener("pagehide", () => rememberPlayback());
+window.addEventListener("pagehide", hidePlaybackUntilReturn);
 syncLayout();
 const storageReady = restoreTracks();
 setupMediaDownloads(saveDownloadedMedia, setScreenActivity, () => activeFolder);
