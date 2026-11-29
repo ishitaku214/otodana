@@ -10,11 +10,11 @@
   <link rel="icon" href="icon-192.png?v=40">
   <link rel="apple-touch-icon" href="icon-192.png?v=40">
   <link rel="manifest" href="manifest.webmanifest?v=40">
-  <link rel="stylesheet" href="style.css?v=77">
+  <link rel="stylesheet" href="style.css?v=78">
   <script src="storage.js?v=70" defer></script>
   <script src="artwork.js?v=50" defer></script>
   <script src="queue.js?v=67" defer></script>
-  <script src="download.js?v=77" defer></script>
+  <script src="download.js?v=78" defer></script>
   <script src="pc-transfer.js?v=71" defer></script>
   <script src="app.js?v=77" defer></script>
 </head>
@@ -53,7 +53,7 @@
           <button type="button" id="folder-back" hidden>‹ ライブラリ</button>
           <div class="library-title-row">
             <h1 id="library-title" tabindex="-1">ライブラリ</h1>
-            <span id="app-version" aria-label="バージョン77">v77</span>
+            <span id="app-version" aria-label="バージョン78">v78</span>
           </div>
           <div class="library-summary">
             <span id="track-count">0 曲</span>
@@ -263,7 +263,7 @@
     <p id="download-csv-message" class="feedback download-list-message" role="status"></p>
     <p id="download-queue-message" class="feedback download-list-message" role="status"></p>
     <div id="download-iphone-actions" hidden>
-      <p id="download-iphone-help" class="feedback">「iPhoneで取得」を押すとSW-DLTが開きます。形式・画質を選び、取得後は「ファイルに保存」を押してください。</p>
+      <p id="download-iphone-help" class="feedback">SW-DLTで「Download Video（動画を保存）」を選びます。取得した動画を端末の「ファイル」に保存してから、下のボタンで取り込んでください。</p>
       <label class="import action action-secondary">取得したファイルを選ぶ
         <input id="download-import-picker" type="file" multiple aria-label="取得したファイルを選ぶ">
       </label>
@@ -280,6 +280,10 @@
             <input data-field="title" type="text" placeholder="タイトル" autocomplete="off" maxlength="300">
             <input data-field="artist" type="text" placeholder="アーティスト名" autocomplete="off" maxlength="300">
             <input data-field="album" type="text" placeholder="アルバム名" autocomplete="off" maxlength="300">
+          </div>
+          <div class="download-mobile-info" hidden>
+            <strong class="download-mobile-title"></strong>
+            <p class="download-mobile-description" hidden></p>
           </div>
           <div class="download-media-options">
             <div class="download-format" role="group">
@@ -300,8 +304,8 @@
               </select></label>
             </div>
           </div>
+          <a class="action action-primary download-iphone-link" aria-describedby="download-iphone-help" hidden>動画でDL</a>
         </div>
-        <a class="action action-secondary download-iphone-link" aria-describedby="download-iphone-help" hidden>iPhoneで取得</a>
         <div class="download-row-info" hidden>
           <span class="download-row-status"></span>
           <progress class="download-row-progress" max="100" hidden></progress>

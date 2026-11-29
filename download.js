@@ -346,7 +346,7 @@ function setupDownloadSettings(setScreenActivity) {
   });
 }
 
-function youtubePreviewUrl(value, size = "mqdefault") {
+function youtubeVideoId(value) {
   let url;
   try { url = new URL(value); } catch { return null; }
   if (url.protocol !== "https:" || url.port || url.username || url.password) return null;
@@ -358,7 +358,12 @@ function youtubePreviewUrl(value, size = "mqdefault") {
     id = url.pathname === "/watch" ? url.searchParams.get("v")
       : url.pathname.match(/^\/(?:shorts|live)\/([\w-]{11})\/?$/)?.[1];
   }
-  return id && /^[\w-]{11}$/.test(id) ? "https://i.ytimg.com/vi/" + id + "/" + size + ".jpg" : null;
+  return id && /^[\w-]{11}$/.test(id) ? id : null;
+}
+
+function youtubePreviewUrl(value, size = "mqdefault") {
+  const id = youtubeVideoId(value);
+  return id ? "https://i.ytimg.com/vi/" + id + "/" + size + ".jpg" : null;
 }
 
 function youtubeWatchUrl(id) {
@@ -519,6 +524,8 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
   const iphoneActions = find("download-iphone-actions");
   const onIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  dialog.toggleAttribute("data-iphone", onIOS);
+  csvButton.hidden = settingsButton.hidden = onIOS;
   const onWindows = location.origin === pcDownloadOrigin || /^Win/i.test(navigator.userAgentData?.platform ?? navigator.platform);
   const progress = find("download-progress");
   const estimatePanel = find("download-estimate");
@@ -566,7 +573,52 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
     }
   }, { root: dialog, rootMargin: "100px" }) : null;
 
+  function renderMobileInfo(row) {
+    const { title, artist, album } = row.sourceInfo ?? {};
+    const author = row.mobileMetadata?.author_name;
+    const details = [artist || (author ? author + "（チャンネル）" : ""), album].filter(Boolean);
+    row.mobileTitle.textContent = title || row.mobileMetadata?.title ||
+      (row.mobileMetadataRequest ? "動画情報を読み込み中…" :
+        isYoutubePlaylist(downloadPageUrl(row.detailsUrl)) && !row.mobileVideoId ? "YouTubeプレイリスト" : "動画情報を表示できません");
+    row.mobileDescription.textContent = details.join(" ・ ");
+    row.mobileDescription.hidden = details.length === 0;
+  }
+
+  function updateMobileInfo(row) {
+    const id = youtubeVideoId(row.detailsUrl);
+    if (row.mobileVideoId !== id) {
+      row.mobileMetadataRequest?.abort();
+      row.mobileMetadataRequest = null;
+      row.mobileVideoId = id;
+      row.mobileMetadata = null;
+      if (id && (!row.sourceInfo?.title || !row.sourceInfo.artist)) {
+        const controller = new AbortController();
+        row.mobileMetadataRequest = controller;
+        const url = new URL("https://www.youtube.com/oembed");
+        url.search = new URLSearchParams({ url: youtubeWatchUrl(id), format: "json" });
+        fetch(url, {
+          credentials: "omit", referrerPolicy: "no-referrer",
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
+        }).then((response) => response.ok ? response.json() : null).then((data) => {
+          if (controller.signal.aborted || typeof data?.title !== "string") return;
+          row.mobileMetadata = {
+            title: data.title.slice(0, 300),
+            author_name: typeof data.author_name === "string" ? data.author_name.slice(0, 300) : "",
+          };
+        }).catch(() => {
+          // A link can still be sent to SW-DLT when its preview is unavailable.
+        }).finally(() => {
+          if (controller.signal.aborted) return;
+          row.mobileMetadataRequest = null;
+          renderMobileInfo(row);
+        });
+      }
+    }
+    renderMobileInfo(row);
+  }
+
   function updatePreview(row) {
+    if (onIOS) updateMobileInfo(row);
     const url = youtubePreviewUrl(row.input.value.trim()) ?? row.sourceThumbnail;
     if (url === row.previewUrl) return;
     row.previewUrl = url;
@@ -594,13 +646,14 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       row.quality.setAttribute("aria-label", number + "件目の動画画質");
       row.audioFormat.setAttribute("aria-label", number + "件目の音声形式");
       row.clear.setAttribute("aria-label", number + "件目の登録をクリア");
-      row.shortcut.setAttribute("aria-label", number + "件目をiPhoneで取得");
+      row.shortcut.setAttribute("aria-label", number + "件目を動画でDL");
       row.progress.setAttribute("aria-label", number + "件目の進み具合");
     });
   }
 
   function removeRow(row) {
     playlistPreviewObserver?.unobserve(row.element);
+    row.mobileMetadataRequest?.abort();
     clearPreview(row);
     row.element.remove();
     rows.splice(rows.indexOf(row), 1);
@@ -669,6 +722,11 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       input: query(".download-url"),
       details: query(".download-details"),
       fields: Array.from(element.querySelectorAll("input[data-field]")),
+      editFields: query(".media-edit-fields"),
+      mediaOptions: query(".download-media-options"),
+      mobileInfo: query(".download-mobile-info"),
+      mobileTitle: query(".download-mobile-title"),
+      mobileDescription: query(".download-mobile-description"),
       detailsUrl: downloadPageUrl(url)?.href,
       image: query("img"),
       formatToggle: query(".download-format"),
@@ -686,6 +744,8 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
     };
     const group = "download-format-" + (++nextRowId);
     row.input.value = url;
+    row.editFields.hidden = row.mediaOptions.hidden = onIOS;
+    row.mobileInfo.hidden = !onIOS;
     applyDownloadInfo(row, saved?.info);
     for (const field of row.fields) {
       const previous = saved?.edits?.[field.dataset.field];
@@ -743,7 +803,7 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       }
       row.detailsUrl = url?.href;
       if (!row.formatChosen) row.formats[defaultFormatForLink(url) === "mp4" ? 0 : 1].checked = true;
-      const playlist = isYoutubePlaylist(url);
+      const playlist = !onIOS && isYoutubePlaylist(url);
       setRowState(row, "", playlist ? "プレイリスト内の曲をまとめて読み込みます。" : "");
       showQualitySizes(row);
       updatePreview(row);
@@ -835,7 +895,7 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       for (const format of row.formats) format.disabled = !editingFormat || audioOnly;
     }
     estimatePanel.hidden = !approval;
-    startActions.hidden = Boolean(approval);
+    startActions.hidden = onIOS || Boolean(approval);
     start.disabled = more.disabled = skip.disabled = locked || !rows.some((row) => row.input.value.trim());
     if (more.disabled) showOptions(false);
     confirm.disabled = busy || Boolean(approval?.items.some((item) => item.needsEstimate));
