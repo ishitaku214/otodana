@@ -646,7 +646,7 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       row.quality.setAttribute("aria-label", number + "件目の動画画質");
       row.audioFormat.setAttribute("aria-label", number + "件目の音声形式");
       row.clear.setAttribute("aria-label", number + "件目の登録をクリア");
-      row.shortcut.setAttribute("aria-label", number + "件目を動画でDL");
+      row.shortcut.setAttribute("aria-label", number + "件目をダウンロード");
       row.progress.setAttribute("aria-label", number + "件目の進み具合");
     });
   }

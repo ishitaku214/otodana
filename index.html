@@ -10,13 +10,13 @@
   <link rel="icon" href="icon-192.png?v=40">
   <link rel="apple-touch-icon" href="icon-192.png?v=40">
   <link rel="manifest" href="manifest.webmanifest?v=40">
-  <link rel="stylesheet" href="style.css?v=78">
+  <link rel="stylesheet" href="style.css?v=79">
   <script src="storage.js?v=70" defer></script>
   <script src="artwork.js?v=50" defer></script>
   <script src="queue.js?v=67" defer></script>
-  <script src="download.js?v=78" defer></script>
+  <script src="download.js?v=79" defer></script>
   <script src="pc-transfer.js?v=71" defer></script>
-  <script src="app.js?v=77" defer></script>
+  <script src="app.js?v=79" defer></script>
 </head>
 <body data-view="library">
   <svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -53,7 +53,7 @@
           <button type="button" id="folder-back" hidden>‹ ライブラリ</button>
           <div class="library-title-row">
             <h1 id="library-title" tabindex="-1">ライブラリ</h1>
-            <span id="app-version" aria-label="バージョン78">v78</span>
+            <span id="app-version" aria-label="バージョン79">v79</span>
           </div>
           <div class="library-summary">
             <span id="track-count">0 曲</span>
@@ -205,7 +205,7 @@
     </div>
     <div class="add-options">
       <label class="import action action-secondary"><svg class="ui-icon" aria-hidden="true"><use href="#icon-file"/></svg>端末のファイルを選ぶ
-        <input id="file-picker" type="file" accept=".mp3,.wav,.mp4,.m4v,.mov,.webm,audio/mpeg,audio/wav,video/mp4,video/quicktime,video/webm" multiple aria-label="端末のファイルを選ぶ" autofocus>
+        <input id="file-picker" type="file" accept=".mp3,.wav,.m4a,.mp4,.m4v,.mov,.webm,audio/mpeg,audio/wav,audio/mp4,video/mp4,video/quicktime,video/webm" multiple aria-label="端末のファイルを選ぶ" autofocus>
       </label>
       <button type="button" id="download-open" class="import action action-secondary"><svg class="ui-icon" aria-hidden="true"><use href="#icon-download"/></svg>ダウンロード</button>
       <button type="button" id="pc-transfer-open" class="import action action-secondary"><svg class="ui-icon" aria-hidden="true"><use href="#icon-sync"/></svg>ほか端末と同期</button>
@@ -263,7 +263,7 @@
     <p id="download-csv-message" class="feedback download-list-message" role="status"></p>
     <p id="download-queue-message" class="feedback download-list-message" role="status"></p>
     <div id="download-iphone-actions" hidden>
-      <p id="download-iphone-help" class="feedback">SW-DLTで「Download Video（動画を保存）」を選びます。取得した動画を端末の「ファイル」に保存してから、下のボタンで取り込んでください。</p>
+      <p id="download-iphone-help" class="feedback">SW-DLTで「Download Video（動画）」または「Download Audio（音声）」を選びます。「ファイルに保存」してから、下のボタンで取り込んでください。</p>
       <label class="import action action-secondary">取得したファイルを選ぶ
         <input id="download-import-picker" type="file" multiple aria-label="取得したファイルを選ぶ">
       </label>
@@ -304,7 +304,7 @@
               </select></label>
             </div>
           </div>
-          <a class="action action-primary download-iphone-link" aria-describedby="download-iphone-help" hidden>動画でDL</a>
+          <a class="action action-primary download-iphone-link" aria-describedby="download-iphone-help" hidden>ダウンロード</a>
         </div>
         <div class="download-row-info" hidden>
           <span class="download-row-status"></span>

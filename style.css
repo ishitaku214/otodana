@@ -1203,6 +1203,9 @@ body[data-video-expanded]:not([data-video-controls]) .player-controls {
 .download-list-message { margin: 0 0 8px; }
 .download-list-message:empty { display: none; }
 #download-iphone-actions { display: grid; gap: 6px; margin: 0 0 12px; }
+#download-dialog[data-iphone] { padding-block-start: 12px; }
+#download-dialog[data-iphone] #download-options { margin-block: -4px 2px; }
+#download-iphone-help.feedback { margin: 0; line-height: 1.45; }
 #download-dialog[data-iphone] .download-details {
   grid-template-columns: clamp(60px, 20vw, 100px) minmax(0, 1fr) auto;
   gap: 8px;
