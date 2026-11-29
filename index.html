@@ -10,13 +10,13 @@
   <link rel="icon" href="icon-192.png?v=40">
   <link rel="apple-touch-icon" href="icon-192.png?v=40">
   <link rel="manifest" href="manifest.webmanifest?v=40">
-  <link rel="stylesheet" href="style.css?v=79">
+  <link rel="stylesheet" href="style.css?v=80">
   <script src="storage.js?v=70" defer></script>
   <script src="artwork.js?v=50" defer></script>
   <script src="queue.js?v=67" defer></script>
-  <script src="download.js?v=79" defer></script>
-  <script src="pc-transfer.js?v=71" defer></script>
-  <script src="app.js?v=79" defer></script>
+  <script src="download.js?v=80" defer></script>
+  <script src="pc-transfer.js?v=80" defer></script>
+  <script src="app.js?v=80" defer></script>
 </head>
 <body data-view="library">
   <svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -53,7 +53,7 @@
           <button type="button" id="folder-back" hidden>‹ ライブラリ</button>
           <div class="library-title-row">
             <h1 id="library-title" tabindex="-1">ライブラリ</h1>
-            <span id="app-version" aria-label="バージョン79">v79</span>
+            <span id="app-version" aria-label="バージョン80">v80</span>
           </div>
           <div class="library-summary">
             <span id="track-count">0 曲</span>
@@ -180,6 +180,7 @@
         <p id="player-message" class="feedback player-feedback" role="status"></p>
       </div>
       <audio id="audio" preload="metadata"></audio>
+      <audio id="adjusted-audio" preload="metadata"></audio>
     </section>
   </main>
 
@@ -263,7 +264,7 @@
     <p id="download-csv-message" class="feedback download-list-message" role="status"></p>
     <p id="download-queue-message" class="feedback download-list-message" role="status"></p>
     <div id="download-iphone-actions" hidden>
-      <p id="download-iphone-help" class="feedback">SW-DLTで「Download Video（動画）」または「Download Audio（音声）」を選びます。「ファイルに保存」してから、下のボタンで取り込んでください。</p>
+      <p id="download-iphone-help" class="feedback">SW-DLTで「Download Video（動画）」または「Download Audio（音声）」を選びます。「ファイルに保存」してから、下のボタンで取り込んでください。プレイリストは「取り込む」で曲ごとのリンクに分けられます。</p>
       <label class="import action action-secondary">取得したファイルを選ぶ
         <input id="download-import-picker" type="file" multiple aria-label="取得したファイルを選ぶ">
       </label>
@@ -305,6 +306,7 @@
             </div>
           </div>
           <a class="action action-primary download-iphone-link" aria-describedby="download-iphone-help" hidden>ダウンロード</a>
+          <button type="button" class="action action-primary download-playlist-import" hidden>取り込む</button>
         </div>
         <div class="download-row-info" hidden>
           <span class="download-row-status"></span>
@@ -453,6 +455,14 @@ https://youtu.be/LMNOPQRSTUV,mp3</code></pre>
       <div class="details-field">
         <input id="details-album" type="text" maxlength="300" autocomplete="off" autocorrect="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-controls="details-album-suggestions" aria-expanded="false">
         <ul id="details-album-suggestions" class="suggestion-list" role="listbox" aria-label="アルバム候補" hidden></ul>
+      </div>
+      <div class="details-volume" role="group" aria-labelledby="details-volume-label">
+        <span id="details-volume-label">基本音量</span>
+        <div class="details-volume-stepper">
+          <button type="button" id="details-volume-down" class="action action-secondary" aria-label="基本音量を1 dB下げる">−</button>
+          <output id="details-volume-value" aria-live="polite">0 dB</output>
+          <button type="button" id="details-volume-up" class="action action-secondary" aria-label="基本音量を1 dB上げる">＋</button>
+        </div>
       </div>
       <dl class="details-stats">
         <dt>再生回数</dt><dd id="details-plays">0回</dd>

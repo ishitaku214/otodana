@@ -525,7 +525,7 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
   const onIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   dialog.toggleAttribute("data-iphone", onIOS);
-  csvButton.hidden = settingsButton.hidden = onIOS;
+  csvButton.hidden = onIOS;
   const onWindows = location.origin === pcDownloadOrigin || /^Win/i.test(navigator.userAgentData?.platform ?? navigator.platform);
   const progress = find("download-progress");
   const estimatePanel = find("download-estimate");
@@ -647,6 +647,7 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       row.audioFormat.setAttribute("aria-label", number + "件目の音声形式");
       row.clear.setAttribute("aria-label", number + "件目の登録をクリア");
       row.shortcut.setAttribute("aria-label", number + "件目をダウンロード");
+      row.playlistImport.setAttribute("aria-label", number + "件目のプレイリストを取り込む");
       row.progress.setAttribute("aria-label", number + "件目の進み具合");
     });
   }
@@ -740,6 +741,7 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       progress: query(".download-row-progress"),
       clear: query(".download-clear"),
       shortcut: query(".download-iphone-link"),
+      playlistImport: query(".download-playlist-import"),
       previewUrl: null,
     };
     const group = "download-format-" + (++nextRowId);
@@ -835,6 +837,7 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
       persistRows();
       updateControls();
     });
+    row.playlistImport.addEventListener("click", () => importPlaylistRow(row));
     if (before) {
       rows.splice(rows.indexOf(before), 0, row);
       before.element.before(element);
@@ -869,13 +872,17 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
     const locked = Boolean(job || approval || importing);
     const busy = Boolean(job || importing);
     iphoneActions.hidden = !onIOS || locked;
+    settingsButton.hidden = onIOS && !rows.some((row) => isYoutubePlaylist(downloadPageUrl(row.detailsUrl)));
     for (const element of [settingsButton, csvButton]) element.disabled = locked;
     for (const row of rows) {
       const editingFormat = !busy && (!approval || approval.items.some((item) => item.row === row) || approval.rejected.has(row));
       const audioOnly = row.mediaKind === "audio";
+      const playlist = isYoutubePlaylist(downloadPageUrl(row.detailsUrl));
       row.input.disabled = locked;
       row.details.hidden = !row.detailsUrl;
-      row.shortcut.hidden = !onIOS || locked || !row.detailsUrl;
+      row.playlistImport.hidden = !playlist;
+      row.playlistImport.disabled = locked;
+      row.shortcut.hidden = !onIOS || locked || !row.detailsUrl || playlist;
       if (row.shortcut.hidden) {
         row.shortcut.removeAttribute("href");
       } else {
@@ -1060,7 +1067,7 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
     }
   }
 
-  async function requestFor(direct, signal, starting) {
+  async function requestFor(direct, signal, starting, checkQuality = true) {
     if (direct) {
       showProgress(starting
         ? "PCの取得機能を起動しています。「開く」が表示されたら押してください。"
@@ -1070,11 +1077,25 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
     }
     const connection = direct ? await connectToPC(signal, starting) : readDownloadConnection();
     const request = await createDownloadRequest(connection, signal, showProgress);
+    if (!checkQuality) return request;
     const response = await request("/api/downloads/options", { expectedStatuses: [404] });
     if (!response.ok || (await response.json().catch(() => null))?.qualityVersion !== 1) {
       throw new DownloadConnectionError("取得機能が画質設定に対応していません。取得サーバーを更新してからお試しください。");
     }
     return request;
+  }
+
+  function importPlaylistRow(row) {
+    const url = downloadPageUrl(row.input.value.trim());
+    if (job || approval || importing || !isYoutubePlaylist(url)) return;
+    const starting = startPCHelper(onWindows);
+    const item = { row, url: url.href, format: rowFormat(row), quality: row.quality.value, playlist: true };
+    runTask(async (signal) => {
+      const request = await requestFor(onWindows, signal, starting, false);
+      const batch = await expandPlaylists([item], 0, request, signal);
+      message.textContent = batch.items.length ? batch.items.length + "件のリンクを一覧に追加しました。"
+        : (batch.refusal || row.status.textContent) + " 元のリンクは一覧に残ります。";
+    });
   }
 
   async function expandPlaylists(items, excluded, request, signal) {
@@ -1238,7 +1259,10 @@ function setupMediaDownloads(saveMedia, setScreenActivity, getDestination) {
     destinationLabel.textContent = folder ? "保存先 「" + folder.name + "」" : "";
     if (!job) {
       message.textContent = "";
-      for (const row of rows) updatePreview(row);
+      for (const row of rows) {
+        if (onIOS && playlistPreviewObserver) playlistPreviewObserver.observe(row.element);
+        else updatePreview(row);
+      }
     }
     updateControls();
     dialog.showModal();

@@ -2,6 +2,7 @@
 
 const get = (id) => document.getElementById(id);
 const audio = get("audio");
+const adjustedAudio = get("adjusted-audio");
 const video = get("player-video");
 const desktopPlaybackVolume = 0.5;
 const playbackPlatform = navigator.userAgentData?.platform || navigator.platform;
@@ -20,6 +21,8 @@ const fullscreenRoot = document.documentElement;
 const playerCover = get("player-cover");
 const playerStage = videoStage.parentElement;
 let media = audio;
+let volumeContext;
+let volumeGain;
 const mediaFormats = {
   mp3: "audio/mpeg",
   wav: "audio/wav",
@@ -342,6 +345,38 @@ function displayTrackTitle(track) {
 
 function isVideo(track) {
   return mediaFormats[track?.format]?.startsWith("video/") ?? false;
+}
+
+function trackVolumeDb(track) {
+  const value = track?.edits?.volumeDb;
+  return Number.isInteger(value) && Math.abs(value) <= 5 ? value : 0;
+}
+
+function preferredAudio(track) {
+  if (desktopPlayback) return audio;
+  if (document.hidden) {
+    // Continue using the same element on the lock screen when it can still play.
+    return media === adjustedAudio && volumeContext?.state === "running" ? adjustedAudio : audio;
+  }
+  if (!trackVolumeDb(track)) return audio;
+  if (!volumeGain && typeof AudioContext === "function") {
+    try {
+      volumeContext ??= new AudioContext();
+      const gain = volumeContext.createGain();
+      volumeContext.createMediaElementSource(adjustedAudio).connect(gain);
+      gain.connect(volumeContext.destination);
+      volumeGain = gain;
+    } catch {
+      return audio;
+    }
+  }
+  return volumeGain ? adjustedAudio : audio;
+}
+
+function applyTrackVolume() {
+  const gain = 10 ** (trackVolumeDb(current) / 20);
+  if (desktopPlayback) audio.volume = video.volume = desktopPlaybackVolume * gain;
+  if (volumeGain) volumeGain.gain.value = gain;
 }
 
 function videoAudioType(track) {
@@ -859,9 +894,10 @@ async function play() {
   try {
     if (media.error) media.load();
     applyResumePosition();
+    const volumeReady = media === adjustedAudio && volumeContext.state !== "running" ? volumeContext.resume() : undefined;
     const started = media.play();
     syncCompanionVideo();
-    await started;
+    await Promise.all([started, volumeReady]);
     if (request === playRequest) updatePlayback();
   } catch (error) {
     if (request !== playRequest) return;
@@ -878,6 +914,13 @@ async function play() {
     if (backgroundAdvance?.track === current && document.hidden && error.name === "NotAllowedError") {
       updatePlayback();
       return;
+    }
+    if (media === adjustedAudio && volumeContext.state !== "running") {
+      const position = resumePosition ?? media.currentTime;
+      const recorded = recordedCurrent;
+      loadTrack(current, position, false, true);
+      recordedCurrent = recorded;
+      return play();
     }
     tellPlayer(error.name === "NotAllowedError"
       ? "再生ボタンを押して再生を始めてください。"
@@ -1080,15 +1123,19 @@ function selectTrack(track, followQueue = false, scope, query = "", automatic = 
     queue.start(scope ?? folder?.tracks ?? rootTracks(), track);
   }
   const changed = current !== track;
+  const audioChanged = !changed && !followQueue && media !== video && preferredAudio(track) !== media;
   backgroundAdvance = null;
-  if (changed) {
-    loadTrack(track, null, automatic);
+  if (changed || audioChanged) {
+    const position = audioChanged && !media.ended ? resumePosition ?? media.currentTime : null;
+    const recorded = audioChanged && recordedCurrent;
+    loadTrack(track, position, automatic);
+    recordedCurrent = recorded;
   } else if (media.ended || followQueue) {
     recordedCurrent = false;
     media.currentTime = 0;
   }
   playbackTracking = true;
-  const playBeforeRender = automatic && media === audio;
+  const playBeforeRender = automatic && media !== video;
   if (playBeforeRender) {
     if (document.hidden) backgroundAdvance = { track, checking: false };
     // Keep the audio hand-off in the media event before any artwork or list work.
@@ -1100,15 +1147,16 @@ function selectTrack(track, followQueue = false, scope, query = "", automatic = 
   if (!playBeforeRender) play();
 }
 
-function loadTrack(track, position = null, automatic = false) {
+function loadTrack(track, position = null, automatic = false, useDefaultAudio = false) {
   const videoTrack = isVideo(track);
   const audioType = videoAudioType(track);
-  const nextMedia = videoTrack && !audioType ? video : audio;
-  const keepAudioSource = automatic && media === audio && nextMedia === audio && Boolean(objectUrl);
+  const nextMedia = videoTrack && !audioType ? video : useDefaultAudio ? audio : preferredAudio(track);
+  const keepAudioSource = automatic && media !== video && nextMedia === media && Boolean(objectUrl);
   const previousUrl = keepAudioSource ? objectUrl : null;
   clearSource(videoTrack, keepAudioSource);
   current = track;
   media = nextMedia;
+  applyTrackVolume();
   recordedCurrent = false;
   resumePosition = position;
   video.muted = Boolean(audioType);
@@ -1126,7 +1174,7 @@ function loadTrack(track, position = null, automatic = false) {
 
 function alignCompanionVideo() {
   if (!companionVideoUrl || document.hidden || video.readyState < 1 || video.seeking) return;
-  const time = resumePosition ?? audio.currentTime;
+  const time = resumePosition ?? media.currentTime;
   if (Math.abs(video.currentTime - time) > .25) video.currentTime = time;
 }
 
@@ -1137,7 +1185,7 @@ function syncCompanionVideo() {
     return;
   }
   alignCompanionVideo();
-  if (audio.paused || audio.ended || audio.error) video.pause();
+  if (media.paused || media.ended || media.error) video.pause();
   else if (video.paused) video.play().catch(() => {});
 }
 function move(offset, automatic = false) {
@@ -1160,10 +1208,10 @@ function advanceAfterEnd() {
 
 function resumeAudioOnReturn() {
   if (document.hidden) return;
-  if (media === audio && advanceAfterEnd()) return;
+  if (media !== video && advanceAfterEnd()) return;
   const advance = backgroundAdvance;
-  if (advance?.track !== current || advance.checking || media !== audio) return;
-  if (audio.currentTime > .05 && !audio.paused) {
+  if (advance?.track !== current || advance.checking || media === video) return;
+  if (media.currentTime > .05 && !media.paused) {
     backgroundAdvance = null;
     return;
   }
@@ -1175,8 +1223,8 @@ function resumeAudioOnReturn() {
     advance.checking = false;
     if (document.hidden) return;
     backgroundAdvance = null;
-    if (audio.currentTime > .05 && !audio.paused) return;
-    audio.load();
+    if (media.currentTime > .05 && !media.paused) return;
+    media.load();
     play();
   }, 2500);
 }
@@ -1785,9 +1833,10 @@ async function readTrackDuration(track, signal) {
 async function openTrackDetails(track) {
   if (!tracks.includes(track) || detailsDialog.open) return;
   const draft = { track, entries: track.folder?.tracks ?? rootTracks(), cover: track.edits?.cover ?? null,
-    coverRequest: 0, durationLookup: new AbortController() };
+    volumeDb: trackVolumeDb(track), coverRequest: 0, durationLookup: new AbortController() };
   detailsDraft = draft;
   get("details-form").reset();
+  renderDetailsVolume(draft);
   get("details-message").textContent = "";
   get("details-duration").textContent = "—";
   get("details-added").textContent = displayDetailsDate(track.addedAt);
@@ -3162,6 +3211,19 @@ detailsDialog.addEventListener("cancel", (event) => {
   if (detailsDraft?.saving) event.preventDefault();
 });
 get("details-cancel").addEventListener("click", () => detailsDialog.close());
+function renderDetailsVolume(draft) {
+  const { volumeDb } = draft;
+  get("details-volume-value").value = (volumeDb > 0 ? "+" : "") + volumeDb + " dB";
+  get("details-volume-down").disabled = volumeDb <= -5;
+  get("details-volume-up").disabled = volumeDb >= 5;
+}
+for (const [id, increment] of [["details-volume-down", -1], ["details-volume-up", 1]]) {
+  get(id).addEventListener("click", () => {
+    if (!detailsDraft || detailsDraft.saving) return;
+    detailsDraft.volumeDb = Math.max(-5, Math.min(5, detailsDraft.volumeDb + increment));
+    renderDetailsVolume(detailsDraft);
+  });
+}
 detailsDialog.addEventListener("close", () => {
   if (detailsDialog.open) return;
   detailsDraft?.durationLookup.abort();
@@ -3212,6 +3274,7 @@ get("details-form").addEventListener("submit", async (event) => {
     artist: get("details-artist").value.trim(),
     album: get("details-album").value.trim(),
     cover: draft.cover,
+    volumeDb: draft.volumeDb,
   };
   const changedCover = edits.cover !== (track.edits?.cover ?? null);
   draft.saving = true;
@@ -3221,6 +3284,7 @@ get("details-form").addEventListener("submit", async (event) => {
       await trackStore.updateDetails(database, track.id, (details) => { details.edits = edits; });
     }
     track.edits = edits;
+    if (current === track) applyTrackVolume();
     if (changedCover) {
       await track.preview;
       if (track.thumbnail) URL.revokeObjectURL(track.thumbnail);
@@ -3535,7 +3599,7 @@ videoControls.addEventListener("pointerdown", revealFullscreenControls);
 seek.addEventListener("input", revealFullscreenControls);
 
 function onActiveMedia(event, handler) {
-  for (const element of [audio, video]) {
+  for (const element of [audio, adjustedAudio, video]) {
     element.addEventListener(event, () => {
       if (media === element) handler();
     });
@@ -3552,7 +3616,7 @@ for (const event of ["loadedmetadata", "durationchange", "timeupdate", "seeked"]
 }
 for (const event of ["play", "playing", "pause"]) {
   onActiveMedia(event, () => {
-    if (event === "pause" && media === audio && advanceAfterEnd()) return;
+    if (event === "pause" && media !== video && advanceAfterEnd()) return;
     syncCompanionVideo();
     updatePlayback();
   });

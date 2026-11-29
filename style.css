@@ -1071,6 +1071,18 @@ body[data-video-expanded]:not([data-video-controls]) .player-controls {
   max-height: min(86dvh, 720px);
   overflow: auto;
 }
+.details-volume {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-top: 14px;
+  color: var(--muted);
+}
+.details-volume-stepper { display: grid; grid-template-columns: 44px 65px 44px; align-items: center; }
+.details-volume-stepper .action { padding-inline: 0; font-size: 18px; }
+#details-volume-value { color: var(--ink); text-align: center; font-variant-numeric: tabular-nums; }
 #details-form > label { margin-top: 6px; }
 #details-form input[type="text"] { margin-bottom: 4px; }
 .details-field { position: relative; margin-bottom: 4px; }
@@ -1228,7 +1240,8 @@ body[data-video-expanded]:not([data-video-controls]) .player-controls {
   color: var(--muted);
   font-size: 12px;
 }
-.download-iphone-link { padding-inline: 8px; text-decoration: none; white-space: nowrap; }
+:is(.download-iphone-link, .download-playlist-import) { padding-inline: 8px; text-decoration: none; white-space: nowrap; }
+#download-dialog:not([data-iphone]) .download-playlist-import { grid-column: 2 / -1; justify-self: end; }
 .download-clear { color: var(--muted); }
 .download-clear:disabled { opacity: .35; }
 @media (max-width: 420px) {

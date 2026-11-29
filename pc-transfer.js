@@ -169,10 +169,10 @@ function pcTrackInfo(track, deviceId, displayTitle) {
     detailsVersion: pcTransferDetailsVersion,
   };
   if (track.edits) {
-    entry.edits = {};
-    for (const key of pcTransferTextFields) {
-      if (typeof track.edits[key] === "string") entry.edits[key] = track.edits[key].slice(0, 300);
-    }
+    const fields = Object.fromEntries(pcTransferTextFields
+      .filter((key) => typeof track.edits[key] === "string")
+      .map((key) => [key, track.edits[key].slice(0, 300)]));
+    entry.edits = pcTransferEditsOf({ ...fields, volumeDb: track.edits.volumeDb });
   }
   return entry;
 }
@@ -188,10 +188,7 @@ function validatePCTrack(item) {
     throw new Error("音棚で扱えないファイル情報を受け取りました。");
   }
   const { title, filename, format, pcTransferId, bytes } = item;
-  const edits = {};
-  for (const key of pcTransferTextFields) {
-    if (shortText(item.edits?.[key])) edits[key] = item.edits[key];
-  }
+  const edits = pcTransferEditsOf(item.edits) ?? {};
   return { title, filename, format, pcTransferId, bytes, edits: Object.keys(edits).length ? edits : undefined };
 }
 
@@ -200,6 +197,12 @@ function pcTransferTextFieldsOf(value, maxLength) {
   return Object.fromEntries(pcTransferTextFields
     .filter((key) => typeof value[key] === "string" && value[key].length <= maxLength)
     .map((key) => [key, value[key]]));
+}
+
+function pcTransferEditsOf(value) {
+  const edits = pcTransferTextFieldsOf(value, 300);
+  if (edits && Number.isInteger(value.volumeDb) && Math.abs(value.volumeDb) <= 5) edits.volumeDb = value.volumeDb;
+  return edits;
 }
 
 function isPCArtworkType(type) {
@@ -215,7 +218,7 @@ function pcTrackDetails(track, item) {
     lastPlayed: track.lastPlayed,
     durationSeconds: track.durationSeconds,
     metadata: pcTransferTextFieldsOf(track.metadata, 8192),
-    edits: pcTransferTextFieldsOf(track.edits, 300),
+    edits: pcTransferEditsOf(track.edits),
   })]);
   if (metadata.size > pcTransferDetailsLimit) throw new Error("曲の情報が大きすぎるため転送できません。");
   const covers = [track.sourceCover, track.videoThumbnail, track.edits?.cover];
@@ -288,7 +291,7 @@ async function receivePCDetails(header, next, onChunk) {
     lastPlayed: Number.isSafeInteger(lastPlayed) && lastPlayed >= 0 && lastPlayed <= 8.64e15 ? lastPlayed : undefined,
     durationSeconds: Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : undefined,
     metadata: pcTransferTextFieldsOf(mediaInfo.metadata, 8192),
-    edits: pcTransferTextFieldsOf(mediaInfo.edits, 300),
+    edits: pcTransferEditsOf(mediaInfo.edits),
   };
   for (const { name, bytes, mime } of header.images) {
     const image = await receivePCBlob(next, bytes, mime, onChunk);
