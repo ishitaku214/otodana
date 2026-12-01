@@ -97,12 +97,9 @@ const detailsImage = get("details-image");
 const mobile = matchMedia("(max-width: 730px)");
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const setScreenActivity = createScreenWakeLock();
-let queueTouch;
-let queueWheel;
-let queueWheelTimer;
-let queueSettleTimer;
-let queueSettleFrame;
 const mediaSession = navigator.mediaSession;
+let mediaSessionActive = false;
+let playbackPageLeaving = false;
 const tracks = [];
 const folders = [];
 let activeFolder = null;
@@ -118,6 +115,7 @@ let database = null;
 let current = null;
 let objectUrl = null;
 let companionVideoUrl = null;
+let companionDriftSince = null;
 const audioUnsupportedVideos = new WeakSet();
 let artworkUrl = null;
 let artworkTrack = null;
@@ -137,16 +135,21 @@ let searching = false;
 let libraryNavigation;
 let searchSuggestionsOpen = false;
 let recordedCurrent = false;
+let playCounted = false;
+let playSegmentStart = null;
 let backdrop = null;
 let importQueue = Promise.resolve();
 let pendingImport = null;
 let previewQueue = Promise.resolve();
+let thumbnailCleanupTimer;
+let thumbnailOrder = 0;
 let saveToastTimer;
 let videoLayoutFrame = 0;
 let queueArtworkMotion;
 let queueVideoMotion;
 let miniVideoFrame = 0;
 let miniVideoTime = -Infinity;
+let miniVideoDrawTime = -Infinity;
 let activeLibraryButton = null;
 let seekDrag = null;
 let fullscreenControlsTimer;
@@ -302,26 +305,32 @@ function formatTime(seconds) {
 }
 
 function updateTime() {
+  if (document.hidden) return;
   const canSeek = Boolean(current) && !media.error && Number.isFinite(media.duration) && media.duration > 0;
   const seconds = canSeek ? (seekDrag?.media === media ? seekDrag.time : media.currentTime) : 0;
   const duration = canSeek ? media.duration : 0;
   const progress = duration ? Math.min(100, seconds / duration * 100) : 0;
   document.body.style.setProperty("--progress", progress + "%");
-  seek.disabled = !canSeek;
-  seek.max = duration || 1;
+  if (seek.disabled === canSeek) seek.disabled = !canSeek;
+  const max = String(duration || 1);
+  if (seek.max !== max) seek.max = max;
   seek.value = seconds;
   const elapsedSeconds = Math.floor(Math.min(duration, Math.max(0, seconds)));
   const totalSeconds = Math.floor(duration);
   const elapsed = formatTime(elapsedSeconds);
   const total = formatTime(totalSeconds);
-  get("elapsed").textContent = elapsed;
-  get("duration").textContent = "−" + formatTime(totalSeconds - elapsedSeconds);
-  seek.setAttribute("aria-valuetext", total + "のうち" + elapsed);
+  const elapsedLabel = get("elapsed");
+  const remainingLabel = get("duration");
+  const remaining = "−" + formatTime(totalSeconds - elapsedSeconds);
+  const seekLabel = total + "のうち" + elapsed;
+  if (elapsedLabel.textContent !== elapsed) elapsedLabel.textContent = elapsed;
+  if (remainingLabel.textContent !== remaining) remainingLabel.textContent = remaining;
+  if (seek.getAttribute("aria-valuetext") !== seekLabel) seek.setAttribute("aria-valuetext", seekLabel);
 }
 
 function updatePlayback() {
   const playing = Boolean(current) && !media.paused && !media.ended && !media.error;
-  if (mediaSession && "playbackState" in mediaSession) mediaSession.playbackState = playing ? "playing" : (current ? "paused" : "none");
+  if (!current) setMediaSessionActive(false);
   setScreenActivity("playback", playing);
   for (const button of [toggle, miniToggle]) {
     button.firstElementChild.dataset.playing = String(playing);
@@ -436,13 +445,39 @@ function setMarquee(element, value, optional = false) {
 }
 
 function updateMediaMetadata() {
-  if (!mediaSession || typeof MediaMetadata !== "function") return;
-  mediaSession.metadata = current ? new MediaMetadata({
+  if (!mediaSessionActive || !current || typeof MediaMetadata !== "function") return;
+  mediaSession.metadata = new MediaMetadata({
     title: displayTrackTitle(current),
     artist: trackArtist(current),
     album: trackAlbum(current),
     artwork: artworkTrack === current && artworkUrl ? [{ src: artworkUrl }] : [],
-  }) : null;
+  });
+}
+
+function setMediaSessionActive(active) {
+  if (!mediaSession || mediaSessionActive === active) return;
+  mediaSessionActive = active;
+  const actions = {
+    play: () => { if (media.paused || media.ended) togglePlayback(); },
+    pause,
+    previoustrack: () => move(-1, document.hidden),
+    nexttrack: () => move(1, document.hidden),
+  };
+  for (const [action, handler] of Object.entries(actions)) {
+    try {
+      mediaSession.setActionHandler(action, active ? handler : null);
+    } catch {
+      // The system decides which playback controls are available.
+    }
+  }
+  if (active) {
+    // Let the browser derive playing and paused from the real media element.
+    updateMediaMetadata();
+  } else {
+    mediaSession.playbackState = "none";
+    mediaSession.metadata = null;
+    mediaSession.setPositionState?.();
+  }
 }
 
 function queueTrackButton(track, action, showArtist = false) {
@@ -455,6 +490,7 @@ function queueTrackButton(track, action, showArtist = false) {
   thumbnail.setAttribute("aria-hidden", "true");
   const image = document.createElement("img");
   image.alt = "";
+  image.loading = "lazy";
   image.hidden = !track.thumbnail;
   if (track.thumbnail) image.src = track.thumbnail;
   thumbnail.append(image);
@@ -557,9 +593,7 @@ function renderQueue(anchor = false) {
   });
   queueList.replaceChildren(...rows);
   get("queue-empty").hidden = Boolean(rows.length);
-  if (anchor) {
-    resetQueueScroll();
-  }
+  scheduleThumbnailCleanup();
   queuePanel.scrollTop = anchor ? queueAnchor() : scroll;
   updateQueueViewport();
   scheduleVideoLayout();
@@ -576,11 +610,6 @@ historyClear.addEventListener("click", () => {
 function queueAnchor() {
   // The current row's offset moves when it sticks to the top or bottom.
   return queueHistory.offsetTop + queueHistory.offsetHeight;
-}
-
-function scrollSide(position) {
-  const difference = position - queueAnchor();
-  return Math.abs(difference) <= 2 ? 0 : Math.sign(difference);
 }
 
 function updateQueueViewport() {
@@ -601,106 +630,10 @@ function updateQueueViewport() {
   queuePanel.style.setProperty("--upcoming-overlap", Math.ceil(Math.max(0, pinned.bottom - upcoming.top)) + "px");
 }
 
-function unlockQueueScroll() {
-  clearTimeout(queueSettleTimer);
-  delete queuePanel.dataset.settling;
-}
-
-function resetQueueScroll() {
-  queueTouch = queueWheel = null;
-  clearTimeout(queueWheelTimer);
-  cancelAnimationFrame(queueSettleFrame);
-  unlockQueueScroll();
-}
-
-function settleQueueAt(top, touch = false) {
-  if (touch) {
-    // Cancel the native fling while the correction animates.
-    queuePanel.dataset.settling = "";
-    queuePanel.getBoundingClientRect();
-    clearTimeout(queueSettleTimer);
-    if (!queueTouch?.active) queueSettleTimer = setTimeout(unlockQueueScroll, 420);
-  }
-  cancelAnimationFrame(queueSettleFrame);
-  const from = queuePanel.scrollTop;
-  if (reducedMotion.matches || Math.abs(top - from) <= 2) {
-    queuePanel.scrollTo({ top, behavior: "instant" });
-    return;
-  }
-  const start = performance.now();
-  function animate(now) {
-    const progress = Math.min(1, (now - start) / 230);
-    const eased = 1 - (1 - progress) ** 3;
-    queuePanel.scrollTo({ top: from + (top - from) * eased, behavior: "instant" });
-    if (progress < 1) queueSettleFrame = requestAnimationFrame(animate);
-  }
-  queueSettleFrame = requestAnimationFrame(animate);
-}
-
-function settleHistoryEntry(touch) {
-  const last = historyList.lastElementChild;
-  const anchor = queueAnchor();
-  const threshold = last?.previousElementSibling?.offsetTop ??
-    (last ? last.offsetTop + last.offsetHeight / 2 : anchor / 2);
-  const historyEnd = last
-    ? Math.max(0, Math.min(anchor, last.offsetTop + last.offsetHeight + queueCurrent.offsetHeight - queuePanel.clientHeight))
-    : 0;
-  const target = queuePanel.scrollTop <= threshold ? historyEnd : anchor;
-  settleQueueAt(target, touch);
-}
-
 queuePanel.addEventListener("scroll", () => {
   updateQueueViewport();
   scheduleVideoLayout();
-  const gesture = queueTouch;
-  if (!gesture || gesture.stopped || !gesture.side || (!gesture.active && performance.now() > gesture.until)) return;
-  if (scrollSide(queuePanel.scrollTop) !== gesture.side) {
-    gesture.stopped = true;
-    settleQueueAt(queueAnchor(), true);
-  }
 }, { passive: true });
-queuePanel.addEventListener("touchstart", (event) => {
-  resetQueueScroll();
-  if (event.touches.length === 1 && !event.target.closest(".queue-handle")) {
-    queueTouch = { active: true, stopped: false, side: scrollSide(queuePanel.scrollTop) };
-  }
-}, { passive: true });
-function finishQueueTouch(event) {
-  if (!queueTouch?.active || event.touches.length) return;
-  queueTouch.active = false;
-  queueTouch.until = performance.now() + 1000;
-  if (queueTouch.stopped) queueSettleTimer = setTimeout(unlockQueueScroll, 420);
-  else if (queueTouch.side === 0 && scrollSide(queuePanel.scrollTop) < 0) settleHistoryEntry(true);
-}
-queuePanel.addEventListener("touchend", finishQueueTouch, { passive: true });
-queuePanel.addEventListener("touchcancel", finishQueueTouch, { passive: true });
-queuePanel.addEventListener("wheel", (event) => {
-  if (event.ctrlKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
-  const now = performance.now();
-  if (!queueWheel || now - queueWheel.last > 150) {
-    cancelAnimationFrame(queueSettleFrame);
-    unlockQueueScroll();
-    queueTouch = null;
-    queueWheel = { side: scrollSide(queuePanel.scrollTop), stopped: false };
-  }
-  queueWheel.last = now;
-  clearTimeout(queueWheelTimer);
-  if (queueWheel.stopped) {
-    event.preventDefault();
-    return;
-  }
-  const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? queuePanel.clientHeight : 1;
-  const end = queuePanel.scrollTop + event.deltaY * unit;
-  if (queueWheel.side && scrollSide(end) !== queueWheel.side) {
-    event.preventDefault();
-    queueWheel.stopped = true;
-    settleQueueAt(queueAnchor());
-  } else if (!queueWheel.side) {
-    queueWheelTimer = setTimeout(() => {
-      if (scrollSide(queuePanel.scrollTop) < 0) settleHistoryEntry(false);
-    }, 150);
-  }
-}, { passive: false });
 
 function removeQueued(track) {
   queue.skip(track);
@@ -820,7 +753,6 @@ function showQueue(visible, animate = false) {
   queuePanel.inert = !visible;
   if (visible) renderQueue(true);
   else {
-    resetQueueScroll();
     updateQueueViewport();
     cancelQueueGesture();
     queueThumbnailObserver?.disconnect();
@@ -912,6 +844,7 @@ async function play() {
       return play();
     }
     if (backgroundAdvance?.track === current && document.hidden && error.name === "NotAllowedError") {
+      setMediaSessionActive(false);
       updatePlayback();
       return;
     }
@@ -925,6 +858,7 @@ async function play() {
     tellPlayer(error.name === "NotAllowedError"
       ? "再生ボタンを押して再生を始めてください。"
       : playbackError());
+    setMediaSessionActive(false);
     updatePlayback();
   }
 }
@@ -980,6 +914,7 @@ function clearSource(nextIsVideo = false, keepAudioSource = false) {
   backgroundAdvance = null;
   seekDrag = null;
   resumePosition = null;
+  playSegmentStart = null;
   if (!keepAudioSource) media.pause();
   if (media === video || companionVideoUrl) {
     if (!nextIsVideo) closeVideoExpanded();
@@ -997,6 +932,7 @@ function clearSource(nextIsVideo = false, keepAudioSource = false) {
     video.load();
     URL.revokeObjectURL(companionVideoUrl);
     companionVideoUrl = null;
+    companionDriftSince = null;
   }
   video.removeAttribute("poster");
   videoPoster.hidden = true;
@@ -1116,6 +1052,7 @@ async function showArtwork(track) {
 
 function selectTrack(track, followQueue = false, scope, query = "", automatic = false) {
   if (!track) return;
+  updatePlayCount();
   const folder = track.folder ?? null;
   if (!followQueue) {
     playbackFolder = folder;
@@ -1131,8 +1068,7 @@ function selectTrack(track, followQueue = false, scope, query = "", automatic = 
     loadTrack(track, position, automatic);
     recordedCurrent = recorded;
   } else if (media.ended || followQueue) {
-    recordedCurrent = false;
-    media.currentTime = 0;
+    restartTrackPlayback();
   }
   playbackTracking = true;
   const playBeforeRender = automatic && media !== video;
@@ -1153,6 +1089,7 @@ function loadTrack(track, position = null, automatic = false, useDefaultAudio = 
   const nextMedia = videoTrack && !audioType ? video : useDefaultAudio ? audio : preferredAudio(track);
   const keepAudioSource = automatic && media !== video && nextMedia === media && Boolean(objectUrl);
   const previousUrl = keepAudioSource ? objectUrl : null;
+  if (current !== track || position === null) playCounted = false;
   clearSource(videoTrack, keepAudioSource);
   current = track;
   media = nextMedia;
@@ -1172,21 +1109,41 @@ function loadTrack(track, position = null, automatic = false, useDefaultAudio = 
   if (!automatic) showArtwork(track);
 }
 
-function alignCompanionVideo() {
-  if (!companionVideoUrl || document.hidden || video.readyState < 1 || video.seeking) return;
-  const time = resumePosition ?? media.currentTime;
-  if (Math.abs(video.currentTime - time) > .25) video.currentTime = time;
+function alignCompanionVideo(force = false) {
+  if (!companionVideoUrl || document.hidden || video.readyState < 1 || media.seeking || (video.seeking && !force)) return;
+  const time = Math.min(resumePosition ?? media.currentTime, video.duration || Infinity);
+  const drift = time - video.currentTime;
+  const distance = Math.abs(drift);
+  const rate = media.playbackRate;
+  if (!force) {
+    if (media.paused || media.ended || video.paused) return;
+    // WebKit can report audio and video clocks at different intervals. Let a large gap persist before seeking.
+    const now = performance.now();
+    if (distance >= .75) companionDriftSince ??= now;
+    else companionDriftSince = null;
+    if (companionDriftSince === null || now - companionDriftSince < 900) {
+      const tolerance = video.playbackRate === rate ? .2 : .09;
+      const adjustedRate = distance > tolerance ? rate * (1 + Math.sign(drift) * .04) : rate;
+      if (video.playbackRate !== adjustedRate) video.playbackRate = adjustedRate;
+      return;
+    }
+  }
+  companionDriftSince = null;
+  if (video.playbackRate !== rate) video.playbackRate = rate;
+  if (distance > .06) video.currentTime = time;
 }
 
-function syncCompanionVideo() {
+function syncCompanionVideo(force = false) {
   if (!companionVideoUrl) return;
   if (document.hidden) {
+    companionDriftSince = null;
     video.pause();
     return;
   }
-  alignCompanionVideo();
-  if (media.paused || media.ended || media.error) video.pause();
-  else if (video.paused) video.play().catch(() => {});
+  const shouldPlay = !media.paused && !media.ended && !media.error && !media.seeking;
+  if (!shouldPlay) video.pause();
+  alignCompanionVideo(force || video.paused);
+  if (shouldPlay && video.paused) video.play().catch(() => {});
 }
 function move(offset, automatic = false) {
   if (!current) return false;
@@ -1197,9 +1154,11 @@ function move(offset, automatic = false) {
 }
 
 function advanceAfterEnd() {
-  if (!current || !media.ended) return false;
+  if (playbackPageLeaving || !current || !media.ended) return false;
+  updatePlayCount();
   if (!move(1, true)) {
     syncCompanionVideo();
+    setMediaSessionActive(false);
     updatePlayback();
     rememberPlayback();
   }
@@ -1237,7 +1196,7 @@ function hidePlaybackUntilReturn() {
 }
 
 function refreshPlaybackOnReturn() {
-  if (document.hidden) return;
+  if (playbackPageLeaving || document.hidden) return;
   resumeAudioOnReturn();
   syncCompanionVideo();
   updateTime();
@@ -1269,14 +1228,18 @@ function togglePlayback() {
   if (!current) return;
   backgroundAdvance = null;
   if (media.paused || media.ended || media.error) {
-    if (media.ended) {
-      recordedCurrent = false;
-      media.currentTime = 0;
-    }
+    if (media.ended) restartTrackPlayback();
     play();
   } else {
     pause();
   }
+}
+
+function restartTrackPlayback() {
+  recordedCurrent = false;
+  playCounted = false;
+  playSegmentStart = null;
+  media.currentTime = 0;
 }
 
 function pause() {
@@ -1305,7 +1268,8 @@ function restoreHistory(savedTracks) {
     const ids = JSON.parse(localStorage.getItem(historyKey) || "[]");
     if (!Array.isArray(ids)) return;
     const entries = new Map(savedTracks.map((track) => [track.id, track]));
-    queue.history = ids.map((id) => entries.get(id)).filter(Boolean).concat(queue.history).slice(-100);
+    queue.history = ids.map((id) => entries.get(id)).filter(Boolean).concat(queue.history).slice(-PlaybackQueue.historyLimit);
+    if (ids.length > PlaybackQueue.historyLimit) saveHistory();
   } catch {
     // Playback history is optional if browser storage is unavailable.
   }
@@ -1340,7 +1304,9 @@ function rememberPlayback(updateQueue = false) {
       };
     }
     const position = resumePosition ?? (media.ended || !Number.isFinite(media.currentTime) ? 0 : media.currentTime);
-    localStorage.setItem(playbackKey, JSON.stringify({ ...playbackSnapshot, position, recorded: recordedCurrent }));
+    localStorage.setItem(playbackKey, JSON.stringify({
+      ...playbackSnapshot, position, recorded: recordedCurrent, counted: playCounted && !media.ended,
+    }));
     lastCheckpoint = performance.now();
   } catch {
     // A blocked or full browser store must never interrupt playback.
@@ -1373,6 +1339,8 @@ function restorePlayback(saved) {
   }
   loadTrack(track, Number.isFinite(state.position) ? Math.max(0, state.position) : 0);
   recordedCurrent = state.recorded === true && queue.history.at(-1) === track;
+  // Older versions already counted a track when it started.
+  playCounted = state.counted ?? (state.recorded === true && state.position > 0);
 }
 
 function applyResumePosition() {
@@ -1894,26 +1862,61 @@ async function resizeCover(file) {
   }
 }
 
-function recordPlay(track) {
-  const time = Date.now();
-  track.plays = (track.plays ?? 0) + 1;
-  track.lastPlayed = time;
+function updatePlaybackStats(track, update) {
+  update(track);
   if (detailsDraft?.track === track) updateDetailsStats(track);
   if (track.folder && folderDetailsDraft?.folder === track.folder) updateFolderPlayStats(track.folder);
   if (track.id !== undefined && track.busy !== "delete") {
-    trackStore.updateDetails(database, track.id, (details) => {
-      details.plays = (details.plays ?? 0) + 1;
-      details.lastPlayed = Math.max(time, details.lastPlayed ?? 0);
-    }).catch(() => {});
+    trackStore.updateDetails(database, track.id, update).catch(() => {});
   }
+}
+
+function startPlaySegment() {
+  if (current && playSegmentStart === null && !media.paused && !media.seeking && !media.ended) {
+    playSegmentStart = media.currentTime;
+  }
+}
+
+function updatePlayCount() {
+  if (!current || playCounted || playSegmentStart === null || media.seeking || media.error) return;
+  if (!Number.isFinite(media.duration) || media.duration <= 0 || media.currentTime - playSegmentStart < media.duration * .9) return;
+  playCounted = true;
+  updatePlaybackStats(current, (details) => { details.plays = (details.plays ?? 0) + 1; });
+  rememberPlayback();
 }
 
 function loadTrackPreview(track) {
   track.previewReady = false;
   const preview = previewQueue.then(() => tracks.includes(track) ? decodeTrackPreview(track) : undefined)
-    .finally(() => { track.previewReady = true; });
+    .finally(() => {
+      track.previewReady = true;
+      scheduleThumbnailCleanup();
+    });
   previewQueue = preview;
   return preview;
+}
+
+function cacheTrackThumbnail(track, thumbnail) {
+  track.thumbnail = URL.createObjectURL(thumbnail);
+  track.thumbnailOrder = ++thumbnailOrder;
+}
+
+function scheduleThumbnailCleanup() {
+  clearTimeout(thumbnailCleanupTimer);
+  thumbnailCleanupTimer = setTimeout(() => {
+    const recentLimit = 24;
+    const cached = tracks.filter((track) => track.thumbnail);
+    if (cached.length <= recentLimit) return;
+    const displayed = new Set(Array.from(document.images, (image) => image.getAttribute("src")));
+    const unused = cached.filter((track) => track !== current && !displayed.has(track.thumbnail));
+    unused.sort((first, second) => second.thumbnailOrder - first.thumbnailOrder);
+    // The source cover and saved media remain available to regenerate a list thumbnail as needed.
+    for (const track of unused.slice(recentLimit)) {
+      URL.revokeObjectURL(track.thumbnail);
+      track.thumbnail = null;
+      track.preview = null;
+    }
+  }, 1200);
 }
 
 async function decodeTrackPreview(track) {
@@ -1923,7 +1926,7 @@ async function decodeTrackPreview(track) {
     const cover = track.edits?.cover ?? track.sourceCover ?? (isVideo(track) ? await getVideoThumbnail(track) : metadata.artwork);
     if (!cover || !tracks.includes(track)) return;
     if (cover === track.videoThumbnail) {
-      track.thumbnail = URL.createObjectURL(cover);
+      cacheTrackThumbnail(track, cover);
       return;
     }
     const image = new Image();
@@ -1939,7 +1942,7 @@ async function decodeTrackPreview(track) {
       context.drawImage(image, (image.naturalWidth - side) / 2, (image.naturalHeight - side) / 2,
         side, side, 0, 0, 96, 96);
       const thumbnail = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", .83));
-      if (thumbnail && tracks.includes(track)) track.thumbnail = URL.createObjectURL(thumbnail);
+      if (thumbnail && tracks.includes(track)) cacheTrackThumbnail(track, thumbnail);
     } finally {
       URL.revokeObjectURL(url);
     }
@@ -2451,7 +2454,7 @@ function renderTracks() {
     const select = document.createElement("button");
     select.type = "button";
     select.className = "track-select";
-    select.innerHTML = '<span class="thumb" aria-hidden="true"><img alt="" hidden></span><span class="track-copy"><span class="track-name"></span><span class="track-artist" hidden></span></span>';
+    select.innerHTML = '<span class="thumb" aria-hidden="true"><img alt="" loading="lazy" hidden></span><span class="track-copy"><span class="track-name"></span><span class="track-artist" hidden></span></span>';
     select.addEventListener("click", (event) => {
       if (trackSelection || editSelection) return selectLibraryRow(row, event);
       selectTrack(track, false, matches, query);
@@ -2493,6 +2496,7 @@ function renderTracks() {
   }
   renderSearchSuggestions();
   updateSelection();
+  scheduleThumbnailCleanup();
 }
 
 async function filterLibrary() {
@@ -3395,7 +3399,7 @@ function scheduleVideoLayout() {
 function paintMiniVideo() {
   cancelAnimationFrame(miniVideoFrame);
   miniVideoFrame = 0;
-  const showingInLibrary = mobile.matches && document.body.dataset.view === "library" && !miniPlayer.inert &&
+  const showingInLibrary = !document.hidden && mobile.matches && document.body.dataset.view === "library" && !miniPlayer.inert &&
     isVideo(current) && video.readyState >= 2 && video.videoWidth && video.videoHeight &&
     !media.ended && !video.error;
   if (!miniVideoContext || !showingInLibrary) {
@@ -3405,7 +3409,8 @@ function paintMiniVideo() {
   }
   // Sample the active video so the mini player never starts a second media stream.
   const time = video.currentTime;
-  if (miniVideo.hidden || (video.paused ? time !== miniVideoTime : Math.abs(time - miniVideoTime) >= 1 / 30)) {
+  const now = performance.now();
+  if (miniVideo.hidden || (time !== miniVideoTime && (video.paused || now - miniVideoDrawTime >= 30))) {
     const scale = Math.min(miniVideo.width / video.videoWidth, miniVideo.height / video.videoHeight);
     const width = video.videoWidth * scale;
     const height = video.videoHeight * scale;
@@ -3414,6 +3419,7 @@ function paintMiniVideo() {
       miniVideoContext.drawImage(video, (miniVideo.width - width) / 2, (miniVideo.height - height) / 2, width, height);
       miniVideo.hidden = false;
       miniVideoTime = time;
+      miniVideoDrawTime = now;
     } catch {
       miniVideo.hidden = true;
     }
@@ -3545,7 +3551,7 @@ for (const event of ["loadedmetadata", "loadeddata", "resize", "seeked", "emptie
     scheduleVideoLayout();
   });
 }
-video.addEventListener("loadedmetadata", alignCompanionVideo);
+video.addEventListener("loadedmetadata", () => alignCompanionVideo(true));
 
 const videoDoubleTapTime = 350;
 
@@ -3609,37 +3615,48 @@ function onActiveMedia(event, handler) {
 onActiveMedia("loadedmetadata", () => {
   applyResumePosition();
   rememberTrackDuration(current, media.duration);
-  alignCompanionVideo();
+  alignCompanionVideo(true);
 });
 for (const event of ["loadedmetadata", "durationchange", "timeupdate", "seeked"]) {
   onActiveMedia(event, updateTime);
 }
 for (const event of ["play", "playing", "pause"]) {
   onActiveMedia(event, () => {
-    if (event === "pause" && media !== video && advanceAfterEnd()) return;
+    if (event === "pause") {
+      updatePlayCount();
+      if (media !== video && advanceAfterEnd()) return;
+    } else startPlaySegment();
     syncCompanionVideo();
     updatePlayback();
   });
 }
 onActiveMedia("waiting", () => { if (companionVideoUrl) video.pause(); });
-onActiveMedia("seeking", alignCompanionVideo);
-onActiveMedia("seeked", syncCompanionVideo);
+onActiveMedia("emptied", () => { playSegmentStart = null; });
+onActiveMedia("seeking", () => {
+  playSegmentStart = null;
+  companionDriftSince = null;
+});
+onActiveMedia("seeked", startPlaySegment);
+onActiveMedia("seeked", () => syncCompanionVideo(true));
 onActiveMedia("seeked", updatePlayback);
 onActiveMedia("seeked", () => rememberPlayback());
 onActiveMedia("pause", () => rememberPlayback());
 onActiveMedia("timeupdate", () => {
+  updatePlayCount();
   if (backgroundAdvance && !media.paused && media.currentTime > .05) backgroundAdvance = null;
-  if (!video.paused) alignCompanionVideo();
+  alignCompanionVideo();
   if (!media.paused && performance.now() - lastCheckpoint >= 2000) rememberPlayback();
 });
 onActiveMedia("playing", () => {
-  if (!current) return;
+  if (playbackPageLeaving || !current || media.paused || media.ended || media.error) return;
+  setMediaSessionActive(true);
   if (recordedCurrent) {
     rememberPlayback();
     return;
   }
   recordedCurrent = true;
-  recordPlay(current);
+  const time = Date.now();
+  updatePlaybackStats(current, (details) => { details.lastPlayed = Math.max(time, details.lastPlayed ?? 0); });
   queue.record(current);
   saveHistory();
   rememberPlayback();
@@ -3649,6 +3666,7 @@ onActiveMedia("ended", advanceAfterEnd);
 onActiveMedia("error", () => {
   if (!current || !media.error) return;
   syncCompanionVideo();
+  setMediaSessionActive(false);
   tellPlayer(playbackError());
   updatePlayback();
   updateTime();
@@ -3660,7 +3678,10 @@ document.addEventListener("visibilitychange", () => {
     syncCompanionVideo();
   } else refreshPlaybackOnReturn();
 });
-window.addEventListener("pageshow", (event) => { if (event.persisted) refreshPlaybackOnReturn(); });
+window.addEventListener("pageshow", (event) => {
+  playbackPageLeaving = false;
+  if (event.persisted) refreshPlaybackOnReturn();
+});
 if (!desktopPlayback && navigator.audioSession) {
   const audioSession = navigator.audioSession;
   audioSession.type = "playback";
@@ -3668,7 +3689,12 @@ if (!desktopPlayback && navigator.audioSession) {
     if (current && audioSession.state === "interrupted") pause();
   });
 }
-window.addEventListener("pagehide", hidePlaybackUntilReturn);
+window.addEventListener("pagehide", () => {
+  playbackPageLeaving = true;
+  hidePlaybackUntilReturn();
+  pause();
+  setMediaSessionActive(false);
+});
 syncLayout();
 const storageReady = restoreTracks();
 setupMediaDownloads(saveDownloadedMedia, setScreenActivity, () => activeFolder);
@@ -3714,22 +3740,6 @@ setupPCTransfer({
     return trackTitle(track);
   },
 }, setScreenActivity);
-
-if (mediaSession) {
-  const actions = {
-    play: () => { if (media.paused || media.ended) togglePlayback(); },
-    pause,
-    previoustrack: () => move(-1, document.hidden),
-    nexttrack: () => move(1, document.hidden),
-  };
-  for (const [action, handler] of Object.entries(actions)) {
-    try {
-      mediaSession.setActionHandler(action, handler);
-    } catch {
-      // The system decides which playback controls are available.
-    }
-  }
-}
 
 if ("serviceWorker" in navigator && /^https?:$/.test(location.protocol)) {
   navigator.serviceWorker.register("./sw.js").catch((error) => {

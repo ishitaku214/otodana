@@ -1,6 +1,7 @@
 "use strict";
 
 class PlaybackQueue {
+  static historyLimit = 30;
   upcoming = [];
   previous = [];
   history = [];
@@ -81,7 +82,7 @@ class PlaybackQueue {
 
   record(track) {
     this.history.push(track);
-    if (this.history.length > 100) this.history.shift();
+    if (this.history.length > PlaybackQueue.historyLimit) this.history.shift();
   }
 
   reorder(track, to) {
