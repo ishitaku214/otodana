@@ -951,7 +951,7 @@ body[data-video-expanded] #video-stage {
   background: #000;
 }
 body[data-video-expanded] #video-skip { bottom: 0; }
-body[data-video-expanded] .video-touch-zone { touch-action: none; }
+body[data-video-expanded] .video-touch-zone { touch-action: none; cursor: pointer; }
 body[data-video-expanded] .player-controls {
   position: absolute;
   inset: auto 0 0;

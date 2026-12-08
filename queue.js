@@ -80,6 +80,17 @@ class PlaybackQueue {
     return track;
   }
 
+  rewind(current, track) {
+    const index = this.previous.lastIndexOf(track);
+    if (index < 0) {
+      this.skip(track);
+      this.upcoming.unshift(current);
+      return;
+    }
+    const traversed = this.previous.splice(index);
+    this.upcoming.unshift(...traversed.slice(1), current);
+  }
+
   record(track) {
     this.history.push(track);
     if (this.history.length > PlaybackQueue.historyLimit) this.history.shift();
@@ -109,6 +120,14 @@ class PlaybackQueue {
       this.previous = this.previous.filter((entry) => entry !== track);
     }
   }
+}
+
+function dragEdgeScroll(pointerY, top, bottom) {
+  const topEdge = top + 24;
+  const bottomEdge = bottom - 34;
+  if (pointerY < topEdge) return -Math.min(14, Math.ceil((topEdge - pointerY) / 3));
+  if (pointerY > bottomEdge) return Math.min(14, Math.ceil((pointerY - bottomEdge) / 3));
+  return 0;
 }
 
 function bindQueueGestures(list, getScrollArea, actions, reducedMotion) {

@@ -153,6 +153,7 @@ let miniVideoDrawTime = -Infinity;
 let activeLibraryButton = null;
 let seekDrag = null;
 let fullscreenControlsTimer;
+let fullscreenRevealTap = false;
 let videoSkipTimer;
 let videoPointer;
 let previousVideoTap;
@@ -174,17 +175,22 @@ function createScreenWakeLock() {
   let requesting = false;
   let refreshQueued = false;
   let retryTimer;
+  let retryDelay;
 
   function shouldKeepScreenOn() {
     return pageActive && !document.hidden && (touch.matches || navigator.standalone === true) && activities.size > 0;
   }
 
   function refreshScreenLock() {
-    if (shouldKeepScreenOn() && (activities.has("transfer") || activities.has("playback"))) {
-      retryTimer ??= setInterval(refresh, 15_000);
-    } else {
+    let delay = 0;
+    if (shouldKeepScreenOn()) {
+      if (activities.has("transfer")) delay = 15_000;
+      else if (activities.has("playback")) delay = 60_000;
+    }
+    if (delay !== retryDelay) {
       clearInterval(retryTimer);
-      retryTimer = undefined;
+      retryTimer = delay ? setInterval(refresh, delay) : undefined;
+      retryDelay = delay;
     }
     refresh();
   }
@@ -556,7 +562,12 @@ function renderQueue(anchor = false) {
   const historyRows = history.map((track) => {
     const row = document.createElement("li");
     row.append(queueTrackButton(track, () => {
-      selectTrack(track);
+      if (queue.shuffled) {
+        if (track !== current) {
+          queue.rewind(current, track);
+          selectTrack(track, true);
+        } else if (media.paused || media.ended) togglePlayback();
+      } else selectTrack(track);
       queueToggle.focus({ preventScroll: true });
     }, true));
     return row;
@@ -644,6 +655,12 @@ function removeQueued(track) {
 const cancelQueueGesture = bindQueueGestures(queueList, () => queuePanel, {
   reorder: (track, index) => { queue.reorder(track, index); renderQueue(); rememberPlayback(true); },
   remove: removeQueued,
+  scrollDrag({ clientY }) {
+    const panel = queuePanel.getBoundingClientRect();
+    const start = Math.max(panel.top, queueCurrent.getBoundingClientRect().bottom);
+    const movement = dragEdgeScroll(clientY, start, panel.bottom);
+    return movement < 0 ? Math.max(movement, Math.min(0, queueAnchor() - queuePanel.scrollTop)) : movement;
+  },
 }, reducedMotion);
 
 const queueMediaMotion = { duration: 290, easing: "cubic-bezier(.22,.8,.24,1)", fill: "both" };
@@ -1341,6 +1358,7 @@ function restorePlayback(saved) {
   recordedCurrent = state.recorded === true && queue.history.at(-1) === track;
   // Older versions already counted a track when it started.
   playCounted = state.counted ?? (state.recorded === true && state.position > 0);
+  return track;
 }
 
 function applyResumePosition() {
@@ -1355,6 +1373,7 @@ function applyResumePosition() {
 }
 
 async function restoreTracks() {
+  let restoredTrack;
   try {
     const connection = await trackStore.open();
     try {
@@ -1393,7 +1412,11 @@ async function restoreTracks() {
       tracks.unshift(...saved);
       database = connection;
       restoreHistory(saved);
-      restorePlayback(savedById);
+      restoredTrack = restorePlayback(savedById);
+      if (restoredTrack?.folder) {
+        activeFolder = restoredTrack.folder;
+        get("library-title").textContent = activeFolder.name;
+      }
     } catch (error) {
       connection.close();
       throw error;
@@ -1401,8 +1424,24 @@ async function restoreTracks() {
   } catch (error) {
     console.warn("保存した曲を読み込めませんでした。", error);
   } finally {
-    filterLibrary();
+    await filterLibrary();
+    if (restoredTrack && current === restoredTrack && activeFolder === (restoredTrack.folder ?? null)) {
+      scrollToRestoredTrack(restoredTrack);
+    }
   }
+}
+
+function scrollToRestoredTrack(track) {
+  const row = Array.from(list.children).find((item) => item.track === track);
+  if (!row || (row === list.firstElementChild && !folderList.childElementCount)) return;
+  const scrollArea = libraryScrollArea();
+  const stickyTop = parseFloat(getComputedStyle(librarySearch).top) || 0;
+  const viewportTop = mobile.matches ? library.getBoundingClientRect().top : 0;
+  const rowTop = viewportTop + stickyTop + librarySearch.offsetHeight + 6;
+  const target = Math.ceil(row.getBoundingClientRect().top + scrollArea.scrollTop - rowTop);
+  const extra = target - (scrollArea.scrollHeight - scrollArea.clientHeight);
+  if (extra > 0) libraryContent.style.paddingBottom = extra + "px";
+  scrollArea.scrollTop = Math.max(0, target);
 }
 
 function libraryLayout(folderEdit, addedTrack, addedId, destination = addedTrack?.folder, removal) {
@@ -2170,6 +2209,7 @@ function showFolder(folder) {
   get("folder-back").hidden = !folder;
   get("library-title").tabIndex = -1;
   get("library-title").focus({ preventScroll: true });
+  libraryContent.style.removeProperty("padding-bottom");
   libraryScrollArea().scrollTop = 0;
   search.value = "";
   tellLibrary("");
@@ -2684,7 +2724,7 @@ function libraryReorderTarget(track, target) {
   const direction = Math.sign(target - from);
   const moving = new Set(entries);
   while (target !== from && moving.has(rows[target].track)) target -= direction;
-  return target === from ? null : { entries, neighbor: rows[target], direction, moving, rows };
+  return { entries, neighbor: rows[target], direction: target === from ? 0 : direction, moving, rows };
 }
 
 let libraryInsertLine = null;
@@ -2716,12 +2756,9 @@ const cancelLibraryGesture = bindQueueGestures(list, libraryScrollArea, {
   group: editedTracksFor,
   shiftNeighbors: false,
   scrollDrag({ clientY }) {
-    const topEdge = librarySearch.getBoundingClientRect().bottom + 24;
+    const top = librarySearch.getBoundingClientRect().bottom;
     const bottom = mobile.matches && !miniPlayer.hidden ? miniPlayer.getBoundingClientRect().top : window.innerHeight;
-    const bottomEdge = bottom - 34;
-    if (clientY < topEdge) return -Math.min(14, Math.ceil((topEdge - clientY) / 3));
-    if (clientY > bottomEdge) return Math.min(14, Math.ceil((clientY - bottomEdge) / 3));
-    return 0;
+    return dragEdgeScroll(clientY, top, bottom);
   },
   previewDrop(event) {
     const destination = folderAtPointer(event);
@@ -2734,6 +2771,11 @@ const cancelLibraryGesture = bindQueueGestures(list, libraryScrollArea, {
       return;
     }
     const { neighbor, direction, moving, rows } = insertion;
+    if (!direction) {
+      const below = neighbor.nextElementSibling;
+      showLibraryInsertLine(below ? below.offsetTop + below.clientTop : neighbor.offsetTop);
+      return below ? Math.min(offset, 0) : Math.max(offset, 0);
+    }
     const remaining = rows.filter((row) => !moving.has(row.track));
     const next = remaining[remaining.indexOf(neighbor) + Number(direction > 0)];
     const first = rows[0];
@@ -2765,7 +2807,7 @@ const cancelLibraryGesture = bindQueueGestures(list, libraryScrollArea, {
   },
   reorder(track, target) {
     const insertion = libraryReorderTarget(track, target);
-    if (!insertion) return;
+    if (!insertion?.direction) return;
     const { entries, neighbor, direction, moving, rows } = insertion;
     const order = activeFolder?.tracks ?? tracks;
     for (let index = order.length - 1; index >= 0; index--) {
@@ -3475,11 +3517,13 @@ function updateVideoTools() {
 function hideFullscreenControls() {
   clearTimeout(fullscreenControlsTimer);
   document.body.removeAttribute("data-video-controls");
+  setFullscreenControlsInert(document.body.hasAttribute("data-video-expanded"));
 }
 
 function revealFullscreenControls() {
   if (!document.body.hasAttribute("data-video-expanded")) return;
   document.body.setAttribute("data-video-controls", "");
+  setFullscreenControlsInert(false);
   clearTimeout(fullscreenControlsTimer);
   fullscreenControlsTimer = setTimeout(() => {
     if (seekDrag) revealFullscreenControls();
@@ -3487,9 +3531,15 @@ function revealFullscreenControls() {
   }, 5000);
 }
 
+function setFullscreenControlsInert(inert) {
+  videoControls.inert = inert;
+  videoFullscreen.closest(".player-foot").inert = inert;
+}
+
 function setVideoExpanded(expanded) {
-  hideFullscreenControls();
   document.body.toggleAttribute("data-video-expanded", expanded);
+  fullscreenRevealTap = false;
+  hideFullscreenControls();
   videoFullscreen.setAttribute("aria-label", expanded ? "動画を縮小" : "動画を全画面");
   videoFullscreen.setAttribute("aria-pressed", String(expanded));
   clearVideoTaps();
@@ -3563,6 +3613,21 @@ function clearVideoTaps() {
   videoSkip.textContent = "";
 }
 
+document.addEventListener("pointerdown", (event) => {
+  fullscreenRevealTap = false;
+  if (event.target.closest(".player-controls, .player-foot")) previousVideoTap = null;
+}, true);
+document.addEventListener("click", (event) => {
+  if (!fullscreenRevealTap) return;
+  fullscreenRevealTap = false;
+  if (event.target.closest("#video-stage, .player-controls, .player-foot")) {
+    event.stopImmediatePropagation();
+    event.preventDefault();
+    // Keep controls inert through the tap's synthesized mouse events.
+    revealFullscreenControls();
+  }
+}, true);
+
 videoStage.addEventListener("pointerdown", (event) => {
   if (!event.isPrimary || event.button !== 0) return;
   const seconds = Number(event.target.dataset?.seconds);
@@ -3582,7 +3647,7 @@ videoStage.addEventListener("pointerup", (event) => {
     previousVideoTap = { ...start, time, controlsVisible };
     if (fullscreen) {
       if (controlsVisible) hideFullscreenControls();
-      else revealFullscreenControls();
+      else fullscreenRevealTap = true;
     }
     return;
   }
