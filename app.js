@@ -66,12 +66,14 @@ const queueVideoSlot = queueArtwork.parentElement;
 const artwork = get("artwork");
 const miniArtwork = get("mini-artwork");
 const miniVideo = get("mini-video");
+const miniVideoSlot = miniVideo.parentElement;
 const miniVideoContext = miniVideo.getContext("2d");
 const videoPoster = get("video-poster");
 const libraryWaveform = createWaveform();
 const queueWaveform = createWaveform();
-queueVideoSlot.append(queueWaveform);
-videoStage.append(createWaveform());
+const miniWaveform = createWaveform();
+queueCurrent.prepend(queueWaveform);
+miniPlayer.prepend(miniWaveform);
 const menu = get("track-menu");
 const menuActions = Array.from(menu.querySelectorAll(":scope > button"));
 const librarySettings = get("library-settings");
@@ -150,6 +152,9 @@ let queueVideoMotion;
 let miniVideoFrame = 0;
 let miniVideoTime = -Infinity;
 let miniVideoDrawTime = -Infinity;
+let waveformContext;
+let waveformInput;
+let waveformTimer;
 let activeLibraryButton = null;
 let seekDrag = null;
 let fullscreenControlsTimer;
@@ -273,6 +278,88 @@ function createWaveform() {
   return waveform;
 }
 
+function stopWaveform() {
+  clearInterval(waveformTimer);
+  waveformTimer = undefined;
+  if (waveformInput) {
+    const { source, analyser, stream, context } = waveformInput;
+    source.disconnect(analyser);
+    for (const track of stream?.getTracks() ?? []) track.stop();
+    if (stream) context.suspend().catch(() => {});
+    waveformInput = undefined;
+  }
+  for (const waveform of [libraryWaveform, miniWaveform, queueWaveform]) {
+    waveform.removeAttribute("data-live");
+  }
+}
+
+function startWaveform() {
+  if (typeof AudioContext !== "function") return;
+  // Tap the existing gain graph, or capture a copy without rerouting native playback.
+  const adjusted = media === adjustedAudio && volumeGain;
+  if (!adjusted && typeof media.captureStream !== "function") return;
+  let stream;
+  try {
+    const context = adjusted ? volumeContext : (waveformContext ??= new AudioContext());
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 1024;
+    analyser.smoothingTimeConstant = .35;
+    analyser.minDecibels = -85;
+    analyser.maxDecibels = -23;
+    if (!adjusted) {
+      stream = media.captureStream();
+      for (const track of stream.getVideoTracks()) track.stop();
+    }
+    const audioTracks = stream?.getAudioTracks();
+    if (audioTracks && !audioTracks.length) return;
+    const source = adjusted ? volumeGain : context.createMediaStreamSource(new MediaStream(audioTracks));
+    source.connect(analyser);
+    if (!adjusted) context.resume().catch(() => {});
+    const bins = [0, 100, 250, 500, 1200, 3500, 10000].map((hz) =>
+      Math.min(analyser.frequencyBinCount, Math.round(hz * analyser.fftSize / context.sampleRate)));
+    return { source, analyser, stream, context, bins, data: new Uint8Array(analyser.frequencyBinCount), url: objectUrl };
+  } catch {
+    for (const track of stream?.getTracks() ?? []) track.stop();
+  }
+}
+
+function visibleWaveforms() {
+  return [
+    !library.inert && libraryWaveform.isConnected ? libraryWaveform : null,
+    mobile.matches && !miniPlayer.inert ? miniWaveform : null,
+    !player.inert && player.dataset.queue === "true" ? queueWaveform : null,
+  ].filter(Boolean);
+}
+
+function updateWaveform() {
+  const targets = visibleWaveforms();
+  if (!current || !targets.length || document.hidden || reducedMotion.matches ||
+    media.paused || media.ended || media.error) {
+    stopWaveform();
+    return;
+  }
+  for (const waveform of [libraryWaveform, miniWaveform, queueWaveform]) {
+    if (!targets.includes(waveform)) waveform.removeAttribute("data-live");
+  }
+  if (waveformInput?.url !== objectUrl) stopWaveform();
+  if (media.readyState < 2 || waveformTimer) return;
+  waveformInput = startWaveform();
+  if (!waveformInput) return;
+  const { analyser, context, bins, data } = waveformInput;
+  waveformTimer = setInterval(() => {
+    if (context.state !== "running") return;
+    analyser.getByteFrequencyData(data);
+    const visible = visibleWaveforms();
+    for (let band = 0; band < bins.length - 1; band++) {
+      let peak = 0;
+      for (let bin = bins[band]; bin < bins[band + 1]; bin++) peak = Math.max(peak, data[bin]);
+      const level = (.12 + .88 * peak / 255).toFixed(2);
+      for (const waveform of visible) waveform.children[band].style.setProperty("--level", level);
+    }
+    for (const waveform of visible) waveform.setAttribute("data-live", "");
+  }, 80);
+}
+
 function syncLayout() {
   const fullscreen = document.body.hasAttribute("data-video-expanded");
   const expanded = fullscreen || (mobile.matches && document.body.dataset.view === "player");
@@ -281,6 +368,7 @@ function syncLayout() {
   player.inert = mobile.matches && !expanded;
   get("theme-color").content = fullscreen ? "#000000" : expanded ? "#121e31" : "#090d15";
   scheduleVideoLayout();
+  updateWaveform();
 }
 
 function showView(view) {
@@ -343,11 +431,12 @@ function updatePlayback() {
     button.setAttribute("aria-label", playing ? "一時停止" : "再生");
   }
   updateVideoTools();
-  activeLibraryButton?.toggleAttribute("data-playing", playing);
+  activeLibraryButton?.parentElement.toggleAttribute("data-playing", playing);
   queueCurrent.toggleAttribute("data-playing", playing);
-  videoStage.toggleAttribute("data-playing", isVideo(current) && playing);
+  miniPlayer.toggleAttribute("data-playing", playing);
   videoStage.toggleAttribute("data-ended", isVideo(current) && media.ended);
   scheduleVideoLayout();
+  updateWaveform();
 }
 
 function trackTitle(track) {
@@ -555,7 +644,7 @@ const queueThumbnailObserver = "IntersectionObserver" in window ? new Intersecti
 function renderQueue(anchor = false) {
   cancelQueueGesture();
   queueThumbnailObserver?.disconnect();
-  const scroll = queuePanel.scrollTop;
+  const offset = anchor ? 0 : queuePanel.scrollTop - queueAnchor();
   setMarquee(get("queue-now-title"), displayTrackTitle(current));
   get("queue-now-artist").textContent = trackArtist(current);
   const history = recordedCurrent ? queue.history.slice(0, -1) : queue.history;
@@ -605,7 +694,7 @@ function renderQueue(anchor = false) {
   queueList.replaceChildren(...rows);
   get("queue-empty").hidden = Boolean(rows.length);
   scheduleThumbnailCleanup();
-  queuePanel.scrollTop = anchor ? queueAnchor() : scroll;
+  queuePanel.scrollTop = queueAnchor() + offset;
   updateQueueViewport();
   scheduleVideoLayout();
 }
@@ -643,7 +732,6 @@ function updateQueueViewport() {
 
 queuePanel.addEventListener("scroll", () => {
   updateQueueViewport();
-  scheduleVideoLayout();
 }, { passive: true });
 
 function removeQueued(track) {
@@ -665,14 +753,13 @@ const cancelQueueGesture = bindQueueGestures(queueList, () => queuePanel, {
 
 const queueMediaMotion = { duration: 290, easing: "cubic-bezier(.22,.8,.24,1)", fill: "both" };
 
-function queueArtworkFrame(element, cover, waveform) {
+function queueArtworkFrame(element, cover) {
   const style = getComputedStyle(element);
   return {
     bounds: element.getBoundingClientRect(),
     shadow: style.boxShadow,
     radius: style.borderRadius,
     coverOpacity: cover ? Number(getComputedStyle(cover).opacity) : Number(element === playerCover),
-    waveOpacity: waveform ? Number(getComputedStyle(waveform).opacity) : 0,
   };
 }
 
@@ -687,9 +774,9 @@ function animateQueueArtwork(from, visible) {
   const thumb = queueVideoSlot.cloneNode(true);
   const cover = playerCover.cloneNode(true);
   cover.removeAttribute("id");
+  thumb.querySelector("canvas")?.remove();
   thumb.querySelector("img").removeAttribute("id");
   cover.querySelector("img").removeAttribute("id");
-  const waveform = thumb.querySelector(".track-waveform");
   overlay.append(thumb, cover);
   playerStage.append(overlay);
   playerStage.setAttribute("data-artwork-transition", "");
@@ -699,8 +786,7 @@ function animateQueueArtwork(from, visible) {
   });
   const motion = overlay.animate([frame(from), frame(to)], queueMediaMotion);
   const coverMotion = cover.animate([{ opacity: from.coverOpacity }, { opacity: to.coverOpacity }], queueMediaMotion);
-  const waveMotion = waveform.animate([{ opacity: from.waveOpacity }, { opacity: 0 }], { ...queueMediaMotion, duration: 130 });
-  queueArtworkMotion = { overlay, cover, waveform, motion, coverMotion, waveMotion };
+  queueArtworkMotion = { overlay, cover, motion, coverMotion };
   motion.finished.then(() => {
     if (queueArtworkMotion?.motion === motion) clearQueueArtworkMotion();
   }, () => {});
@@ -708,8 +794,9 @@ function animateQueueArtwork(from, visible) {
 
 function clearQueueArtworkMotion() {
   if (!queueArtworkMotion) return;
-  const { overlay, motion, coverMotion, waveMotion } = queueArtworkMotion;
-  for (const animation of [motion, coverMotion, waveMotion]) animation.cancel();
+  const { overlay, motion, coverMotion } = queueArtworkMotion;
+  motion.cancel();
+  coverMotion.cancel();
   overlay.remove();
   queueArtworkMotion = null;
   playerStage.removeAttribute("data-artwork-transition");
@@ -719,8 +806,9 @@ function queueVideoFrame() {
   const box = getComputedStyle(videoStage);
   const image = getComputedStyle(video);
   return {
-    bounds: videoStage.getBoundingClientRect(), radius: box.borderRadius,
-    clip: box.clipPath === "none" ? "inset(0px)" : box.clipPath,
+    bounds: player.dataset.queue === "true" && !queueVideoMotion
+      ? queueVideoSlot.getBoundingClientRect() : videoStage.getBoundingClientRect(),
+    radius: box.borderRadius,
     position: image.objectPosition, background: image.backgroundColor,
   };
 }
@@ -736,9 +824,9 @@ function animateQueueVideo(from) {
   const to = queueVideoFrame();
   if (!from.bounds.width || !from.bounds.height || !to.bounds.width || !to.bounds.height) return;
   const stage = playerStage.getBoundingClientRect();
-  const frame = ({ bounds, radius, clip }) => ({
+  const frame = ({ bounds, radius }) => ({
     left: bounds.left - stage.left + "px", top: bounds.top - stage.top + "px",
-    width: bounds.width + "px", height: bounds.height + "px", borderRadius: radius, clipPath: clip,
+    width: bounds.width + "px", height: bounds.height + "px", borderRadius: radius,
   });
   const image = ({ position, background }) => ({ objectPosition: position, backgroundColor: background });
   videoStage.setAttribute("data-queue-motion", "");
@@ -758,7 +846,7 @@ function showQueue(visible, animate = false) {
   const videoPlaying = isVideo(current);
   const from = changing && !videoPlaying && current
     ? queueArtworkFrame(queueArtworkMotion?.overlay ?? (visible ? playerCover : queueVideoSlot),
-      queueArtworkMotion?.cover, queueArtworkMotion?.waveform ?? (visible ? null : queueWaveform)) : null;
+      queueArtworkMotion?.cover) : null;
   const videoFrom = changing && videoPlaying && video.readyState >= 2 && !video.error && !media.ended
     ? queueVideoFrame() : null;
   clearQueueArtworkMotion();
@@ -780,9 +868,10 @@ function showQueue(visible, animate = false) {
     updateVideoLayout();
     animateQueueVideo(videoFrom);
   } else scheduleVideoLayout();
+  updateWaveform();
 }
 
-function updateSelection() {
+function updateSelection(anchorQueue = false) {
   const title = displayTrackTitle(current);
   const artist = trackArtist(current);
   setMarquee(get("now-playing"), title || "曲を選んでください");
@@ -806,7 +895,7 @@ function updateSelection() {
   repeatToggle.setAttribute("aria-pressed", String(queue.repeat));
   repeatToggle.disabled = shuffleToggle.disabled = !current;
   if (player.dataset.queue === "true") {
-    if (current) renderQueue();
+    if (current) renderQueue(anchorQueue);
     else showQueue(false);
   }
   document.body.dataset.hasTrack = String(Boolean(current));
@@ -821,12 +910,12 @@ function updateSelection() {
       activeLibraryButton = button;
     } else {
       button.removeAttribute("aria-current");
-      button.removeAttribute("data-playing");
+      row.removeAttribute("data-playing");
     }
   }
   if (activeLibraryButton) {
-    const thumbnail = activeLibraryButton.querySelector(".thumb");
-    if (libraryWaveform.parentElement !== thumbnail) thumbnail.append(libraryWaveform);
+    const row = activeLibraryButton.parentElement;
+    if (libraryWaveform.parentElement !== row) row.prepend(libraryWaveform);
   } else {
     libraryWaveform.remove();
   }
@@ -927,6 +1016,9 @@ function setBackdrop(image, track) {
 function clearSource(nextIsVideo = false, keepAudioSource = false) {
   clearQueueArtworkMotion();
   clearQueueVideoMotion();
+  stopWaveform();
+  miniVideo.hidden = true;
+  miniVideoTime = -Infinity;
   ++playRequest;
   backgroundAdvance = null;
   seekDrag = null;
@@ -1096,7 +1188,7 @@ function selectTrack(track, followQueue = false, scope, query = "", automatic = 
   }
   if (automatic && changed) showArtwork(track);
   tellLibrary("");
-  updateSelection();
+  updateSelection(changed || followQueue);
   if (!playBeforeRender) play();
 }
 
@@ -3441,15 +3533,16 @@ function scheduleVideoLayout() {
 function paintMiniVideo() {
   cancelAnimationFrame(miniVideoFrame);
   miniVideoFrame = 0;
-  const showingInLibrary = !document.hidden && mobile.matches && document.body.dataset.view === "library" && !miniPlayer.inert &&
-    isVideo(current) && video.readyState >= 2 && video.videoWidth && video.videoHeight &&
-    !media.ended && !video.error;
-  if (!miniVideoContext || !showingInLibrary) {
+  const slot = !miniPlayer.inert && mobile.matches ? miniVideoSlot
+    : !player.inert && player.dataset.queue === "true" ? queueVideoSlot : null;
+  if (!miniVideoContext || !slot || document.hidden || !isVideo(current) ||
+    video.readyState < 2 || !video.videoWidth || !video.videoHeight || media.ended || video.error) {
     miniVideo.hidden = true;
     miniVideoTime = -Infinity;
     return;
   }
-  // Sample the active video so the mini player never starts a second media stream.
+  // Share one canvas between the two views and let it scroll with its own row.
+  if (miniVideo.parentElement !== slot) slot.append(miniVideo);
   const time = video.currentTime;
   const now = performance.now();
   if (miniVideo.hidden || (time !== miniVideoTime && (video.paused || now - miniVideoDrawTime >= 30))) {
@@ -3477,19 +3570,9 @@ function updateVideoLayout() {
   const queued = player.dataset.queue === "true";
   const stage = videoStage.parentElement.getBoundingClientRect();
   const target = (queued ? queueVideoSlot : videoSlot).getBoundingClientRect();
-  const panel = queued ? queuePanel.getBoundingClientRect() : null;
-  let clipTop = 0;
-  let clipBottom = 0;
-  if (queued) {
-    clipTop = Math.max(0, panel.top - target.top);
-    clipBottom = Math.max(0, target.bottom - panel.bottom);
-  }
-  const preview = queued && !media.ended && !video.error && video.readyState >= 2 &&
-    target.height > clipTop + clipBottom;
-  videoStage.toggleAttribute("data-queue-preview", preview);
   for (const [key, value] of Object.entries({
     x: target.left - stage.left, y: target.top - stage.top,
-    w: target.width, h: target.height, "clip-top": clipTop, "clip-bottom": clipBottom,
+    w: target.width, h: target.height,
   })) {
     videoStage.style.setProperty("--video-" + key, value + "px");
   }
@@ -3509,6 +3592,7 @@ window.addEventListener("resize", () => {
   updateQueueViewport();
   scheduleVideoLayout();
 });
+reducedMotion.addEventListener("change", updateWaveform);
 
 function updateVideoTools() {
   videoFullscreen.disabled = !isVideo(current) || video.readyState < 1 || !video.videoWidth;
@@ -3725,7 +3809,7 @@ onActiveMedia("playing", () => {
   queue.record(current);
   saveHistory();
   rememberPlayback();
-  if (player.dataset.queue === "true") renderQueue(true);
+  if (player.dataset.queue === "true") renderQueue();
 });
 onActiveMedia("ended", advanceAfterEnd);
 onActiveMedia("error", () => {
@@ -3738,6 +3822,7 @@ onActiveMedia("error", () => {
 });
 
 document.addEventListener("visibilitychange", () => {
+  updateWaveform();
   if (document.hidden) {
     hidePlaybackUntilReturn();
     syncCompanionVideo();
