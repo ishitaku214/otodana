@@ -41,6 +41,9 @@ const addTracks = get("add-tracks");
 const addDialog = get("add-dialog");
 const library = get("library");
 const libraryContent = get("library-content");
+const libraryHeading = libraryContent.querySelector(".library-heading");
+const librarySummary = libraryContent.querySelector(".library-summary");
+const libraryItems = get("library-items");
 const librarySearch = get("search").closest(".library-search");
 const list = get("tracks");
 const search = get("search");
@@ -48,6 +51,7 @@ const searchSuggestions = get("search-suggestions");
 const seek = get("seek");
 const toggle = get("toggle");
 const miniToggle = get("mini-toggle");
+const miniCoverPlay = get("mini-cover-play");
 const miniPlayer = get("mini-player");
 const player = get("player");
 const queueToggle = get("queue-toggle");
@@ -69,7 +73,11 @@ const miniVideo = get("mini-video");
 const miniVideoSlot = miniVideo.parentElement;
 const miniVideoContext = miniVideo.getContext("2d");
 const videoPoster = get("video-poster");
-const libraryWaveform = createWaveform();
+const spectrumBandCount = 28;
+const spectrumPeakHold = 160;
+const spectrumLevels = new Float32Array(spectrumBandCount);
+const spectrumPeaks = new Float32Array(spectrumBandCount);
+const spectrumPeakTimes = new Float64Array(spectrumBandCount);
 const queueWaveform = createWaveform();
 const miniWaveform = createWaveform();
 queueCurrent.prepend(queueWaveform);
@@ -98,6 +106,8 @@ const detailsSave = get("details-save");
 const detailsImage = get("details-image");
 const mobile = matchMedia("(max-width: 730px)");
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const playerWakeRipples = get("player-wake-ripples");
+const libraryWakeRipples = get("library-wake-ripples");
 const setScreenActivity = createScreenWakeLock();
 const mediaSession = navigator.mediaSession;
 let mediaSessionActive = false;
@@ -152,10 +162,12 @@ let queueVideoMotion;
 let miniVideoFrame = 0;
 let miniVideoTime = -Infinity;
 let miniVideoDrawTime = -Infinity;
+let morphVideoPreview;
 let waveformContext;
 let waveformInput;
 let waveformTimer;
-let activeLibraryButton = null;
+let waveformReleasing = false;
+let waveformRiseAt = 0;
 let seekDrag = null;
 let fullscreenControlsTimer;
 let fullscreenRevealTap = false;
@@ -186,7 +198,7 @@ function createScreenWakeLock() {
     return pageActive && !document.hidden && (touch.matches || navigator.standalone === true) && activities.size > 0;
   }
 
-  function refreshScreenLock() {
+  function refreshScreenLock(checkPlayback = false) {
     let delay = 0;
     if (shouldKeepScreenOn()) {
       if (activities.has("transfer")) delay = 15_000;
@@ -194,17 +206,17 @@ function createScreenWakeLock() {
     }
     if (delay !== retryDelay) {
       clearInterval(retryTimer);
-      retryTimer = delay ? setInterval(refresh, delay) : undefined;
+      retryTimer = delay ? setInterval(() => refresh(delay === 60_000), delay) : undefined;
       retryDelay = delay;
     }
-    refresh();
+    refresh(checkPlayback === true);
   }
 
-  function reportScreenLock(locked) {
-    for (const report of activities.values()) report?.(locked);
+  function reportScreenLock(locked, checkPlayback = false) {
+    for (const [activity, report] of activities) report?.(locked, activity === "playback" && checkPlayback);
   }
 
-  async function refresh() {
+  async function refresh(checkPlayback = false) {
     if (!shouldKeepScreenOn()) {
       const previous = sentinel;
       sentinel = undefined;
@@ -212,7 +224,7 @@ function createScreenWakeLock() {
       return;
     }
     if (sentinel && !sentinel.released) {
-      reportScreenLock(true);
+      reportScreenLock(true, checkPlayback === true);
       return;
     }
     if (requesting) {
@@ -229,7 +241,7 @@ function createScreenWakeLock() {
           sentinel = undefined;
           if (shouldKeepScreenOn()) reportScreenLock(false);
         }, { once: true });
-        reportScreenLock(true);
+        reportScreenLock(true, true);
       } else if (!lock.released) {
         await lock.release();
       } else if (shouldKeepScreenOn()) {
@@ -262,35 +274,142 @@ function createScreenWakeLock() {
     if (active === activities.has(activity)) return;
     if (active) activities.set(activity, report);
     else activities.delete(activity);
-    refreshScreenLock();
+    refreshScreenLock(active && activity === "playback");
   };
+}
+
+function clearWakeRipples() {
+  playerWakeRipples.replaceChildren();
+  libraryWakeRipples.replaceChildren();
+}
+
+function clipLibraryDuringRipples() {
+  if (!libraryWakeRipples.firstElementChild) return;
+  const headingBottom = libraryHeading.getBoundingClientRect().bottom;
+  const searchBottom = librarySearch.getBoundingClientRect().bottom;
+  const items = libraryItems.getBoundingClientRect();
+  const miniTop = miniPlayer.inert || miniPlayer.hidden ? items.bottom : miniPlayer.getBoundingClientRect().top;
+  const clip = (amount) => Math.max(0, amount) + "px";
+  librarySummary.style.setProperty("--ripple-clip-top", clip(headingBottom - librarySummary.getBoundingClientRect().top));
+  selectionTitle.style.setProperty("--ripple-clip-top", clip(headingBottom - selectionTitle.getBoundingClientRect().top));
+  libraryItems.style.setProperty("--ripple-clip-top", clip(searchBottom - items.top));
+  libraryItems.style.setProperty("--ripple-clip-bottom", clip(items.bottom - miniTop));
+}
+
+function showWakeRipples(locked, checkPlayback) {
+  if (!locked) {
+    clearWakeRipples();
+    return;
+  }
+  if (!checkPlayback || document.hidden || reducedMotion.matches || document.body.hasAttribute("data-video-expanded")) return;
+  clearWakeRipples();
+  const layer = player.inert ? libraryWakeRipples : playerWakeRipples;
+  const oldDiameter = Math.max(116, Math.min(252, Math.min(innerWidth, innerHeight) * .42));
+  // Keep the expansion slower even though the rings now travel much farther.
+  const durationScale = (2 / 1.5) * innerHeight / oldDiameter;
+  const count = Math.random() < .5 ? 4 : 5;
+  const first = Math.floor(Math.random() * 4);
+  for (let index = 0; index < count; index++) {
+    const position = (first + index) % 4;
+    const point = document.createElement("div");
+    point.className = "wake-ripple";
+    point.style.left = (index === 4 ? 38 + Math.random() * 24 : 5 + position % 2 * 78 + Math.random() * 12) + "%";
+    point.style.top = (index === 4 ? 42 + Math.random() * 14 : 6 + Math.floor(position / 2) * 55 + Math.random() * 14) + "%";
+    const start = Math.round((index + Math.random()) * 5000 / count);
+    for (let wave = 0; wave < 4; wave++) {
+      const ring = document.createElement("span");
+      ring.style.setProperty("--ripple-delay", (start + wave * 210) + "ms");
+      ring.style.setProperty("--ripple-duration", Math.round((960 + wave * 100) * durationScale) + "ms");
+      ring.style.setProperty("--ripple-opacity", .57 * .72 ** wave);
+      ring.style.setProperty("--ripple-scale", 1 - wave * .10);
+      point.append(ring);
+    }
+    point.lastElementChild.addEventListener("animationend", () => point.remove(), { once: true });
+    layer.append(point);
+  }
+  clipLibraryDuringRipples();
 }
 
 function libraryScrollArea() {
   return mobile.matches ? library : document.scrollingElement;
 }
 
+function measureLibraryHeading() {
+  libraryContent.style.setProperty("--library-heading-height", libraryHeading.getBoundingClientRect().height + "px");
+}
+
+measureLibraryHeading();
+if (typeof ResizeObserver === "function") {
+  new ResizeObserver(measureLibraryHeading).observe(libraryHeading);
+  const clipObserver = new ResizeObserver(clipLibraryDuringRipples);
+  for (const section of [libraryHeading, librarySearch, libraryItems, miniPlayer]) clipObserver.observe(section);
+}
+library.addEventListener("scroll", clipLibraryDuringRipples, { passive: true });
+
 function createWaveform() {
-  const waveform = document.createElement("span");
+  const waveform = document.createElement("canvas");
   waveform.className = "track-waveform";
   waveform.setAttribute("aria-hidden", "true");
-  waveform.innerHTML = "<i></i>".repeat(6);
+  waveform.width = spectrumBandCount * 12;
+  waveform.height = 60;
+  const context = waveform.getContext("2d");
+  waveform.spectrumContext = context;
+  if (context) {
+    const color = context.createLinearGradient(0, 0, waveform.width, 0);
+    color.addColorStop(0, "#ffc677");
+    color.addColorStop(.26, "#e6f39c");
+    color.addColorStop(.54, "#8adfff");
+    color.addColorStop(.76, "#93a7ff");
+    color.addColorStop(1, "#ff95d7");
+    context.fillStyle = color;
+  }
   return waveform;
 }
 
+function drawWaveform(waveform, live) {
+  const context = waveform.spectrumContext;
+  if (!context) return;
+  context.clearRect(0, 0, waveform.width, waveform.height);
+  const steps = 12;
+  const column = waveform.width / spectrumBandCount;
+  const step = waveform.height / steps;
+  for (let band = 0; band < spectrumBandCount; band++) {
+    const x = band * column;
+    const level = Math.round(spectrumLevels[band] * (steps - 1));
+    const peak = Math.round(spectrumPeaks[band] * (steps - 1));
+    context.globalAlpha = .13;
+    context.fillRect(x, waveform.height - step, column - 3, step - 1.6);
+    context.globalAlpha = 1;
+    for (let row = 0; row < level; row++) {
+      context.fillRect(x, waveform.height - (row + 1) * step, column - 3, step - 1.6);
+    }
+    if (peak > level) {
+      context.globalAlpha = .82;
+      context.fillRect(x, waveform.height - (peak + 1) * step, column - 3, 1.6);
+    }
+  }
+  waveform.toggleAttribute("data-live", live);
+}
+
+function disconnectWaveformInput() {
+  if (!waveformInput) return;
+  const { source, analyser, stream, context } = waveformInput;
+  source.disconnect(analyser);
+  for (const track of stream?.getTracks() ?? []) track.stop();
+  if (stream) context.suspend().catch(() => {});
+  waveformInput = undefined;
+}
+
 function stopWaveform() {
+  if (!waveformTimer && !waveformInput) return;
   clearInterval(waveformTimer);
   waveformTimer = undefined;
-  if (waveformInput) {
-    const { source, analyser, stream, context } = waveformInput;
-    source.disconnect(analyser);
-    for (const track of stream?.getTracks() ?? []) track.stop();
-    if (stream) context.suspend().catch(() => {});
-    waveformInput = undefined;
-  }
-  for (const waveform of [libraryWaveform, miniWaveform, queueWaveform]) {
-    waveform.removeAttribute("data-live");
-  }
+  waveformReleasing = false;
+  disconnectWaveformInput();
+  spectrumLevels.fill(0);
+  spectrumPeaks.fill(0);
+  spectrumPeakTimes.fill(0);
+  for (const waveform of [miniWaveform, queueWaveform]) waveform.removeAttribute("data-live");
 }
 
 function startWaveform() {
@@ -302,7 +421,7 @@ function startWaveform() {
   try {
     const context = adjusted ? volumeContext : (waveformContext ??= new AudioContext());
     const analyser = context.createAnalyser();
-    analyser.fftSize = 1024;
+    analyser.fftSize = 2048;
     analyser.smoothingTimeConstant = .35;
     analyser.minDecibels = -85;
     analyser.maxDecibels = -23;
@@ -315,9 +434,14 @@ function startWaveform() {
     const source = adjusted ? volumeGain : context.createMediaStreamSource(new MediaStream(audioTracks));
     source.connect(analyser);
     if (!adjusted) context.resume().catch(() => {});
-    const bins = [0, 100, 250, 500, 1200, 3500, 10000].map((hz) =>
-      Math.min(analyser.frequencyBinCount, Math.round(hz * analyser.fftSize / context.sampleRate)));
-    return { source, analyser, stream, context, bins, data: new Uint8Array(analyser.frequencyBinCount), url: objectUrl };
+    const bins = [1];
+    const highHz = Math.min(14000, context.sampleRate / 2);
+    for (let band = 1; band <= spectrumBandCount; band++) {
+      const hz = 45 * (highHz / 45) ** (band / spectrumBandCount);
+      const bin = Math.round(hz * analyser.fftSize / context.sampleRate);
+      bins.push(Math.min(analyser.frequencyBinCount, Math.max(bins[band - 1] + 1, bin)));
+    }
+    return { source, analyser, stream, context, bins, data: new Uint8Array(analyser.frequencyBinCount) };
   } catch {
     for (const track of stream?.getTracks() ?? []) track.stop();
   }
@@ -325,39 +449,91 @@ function startWaveform() {
 
 function visibleWaveforms() {
   return [
-    !library.inert && libraryWaveform.isConnected ? libraryWaveform : null,
-    mobile.matches && !miniPlayer.inert ? miniWaveform : null,
+    mobile.matches && !miniPlayer.inert && !player.hasAttribute("data-morph") ? miniWaveform : null,
     !player.inert && player.dataset.queue === "true" ? queueWaveform : null,
   ].filter(Boolean);
 }
 
+function releaseSpectrum(visible) {
+  const now = performance.now();
+  let hasEnergy = false;
+  for (let band = 0; band < spectrumBandCount; band++) {
+    spectrumLevels[band] = Math.max(0, spectrumLevels[band] - .08);
+    if (now >= spectrumPeakTimes[band]) {
+      spectrumPeaks[band] = Math.max(spectrumLevels[band], spectrumPeaks[band] - .10);
+    }
+    if (spectrumPeaks[band] > 0) hasEnergy = true;
+  }
+  for (const waveform of visible) drawWaveform(waveform, false);
+  if (!hasEnergy) stopWaveform();
+}
+
+function updateSpectrum() {
+  const visible = visibleWaveforms();
+  if (waveformReleasing) {
+    releaseSpectrum(visible);
+    return;
+  }
+  const live = waveformInput?.context.state === "running";
+  const now = performance.now();
+  const rise = Math.min(1, (now - waveformRiseAt) / 260);
+  if (live) waveformInput.analyser.getByteFrequencyData(waveformInput.data);
+  for (let band = 0; band < spectrumBandCount; band++) {
+    let next;
+    if (live) {
+      const { bins, data } = waveformInput;
+      let energy = 0;
+      for (let bin = bins[band]; bin < bins[band + 1]; bin++) energy = Math.max(energy, data[bin]);
+      next = (energy / 255) ** 1.45;
+    } else {
+      const position = band / (spectrumBandCount - 1);
+      next = (.58 - position * .26) *
+        (.27 + .73 * Math.sin(now / 240 - band * .34) ** 2) *
+        (.48 + .52 * Math.cos(now / 510 + band * .71) ** 2);
+    }
+    next *= rise;
+    const level = spectrumLevels[band];
+    spectrumLevels[band] = next >= level ? level + (next - level) * .7 : Math.max(next, level - .105);
+    if (spectrumLevels[band] >= spectrumPeaks[band]) {
+      spectrumPeaks[band] = spectrumLevels[band];
+      spectrumPeakTimes[band] = now + spectrumPeakHold;
+    } else if (now >= spectrumPeakTimes[band]) {
+      spectrumPeaks[band] = Math.max(spectrumLevels[band], spectrumPeaks[band] - .033);
+    }
+  }
+  for (const waveform of visible) drawWaveform(waveform, live);
+}
+
 function updateWaveform() {
   const targets = visibleWaveforms();
-  if (!current || !targets.length || document.hidden || reducedMotion.matches ||
-    media.paused || media.ended || media.error) {
+  if (!current || !targets.length || document.hidden) {
     stopWaveform();
     return;
   }
-  for (const waveform of [libraryWaveform, miniWaveform, queueWaveform]) {
+  if (reducedMotion.matches) {
+    stopWaveform();
+    for (const waveform of targets) drawWaveform(waveform, false);
+    return;
+  }
+  if (media.paused || media.ended || media.error) {
+    if (waveformTimer && !waveformReleasing) {
+      waveformReleasing = true;
+      const holdUntil = performance.now() + spectrumPeakHold;
+      spectrumPeakTimes.fill(holdUntil);
+    }
+    disconnectWaveformInput();
+    for (const waveform of targets) drawWaveform(waveform, false);
+    return;
+  }
+  for (const waveform of [miniWaveform, queueWaveform]) {
     if (!targets.includes(waveform)) waveform.removeAttribute("data-live");
   }
-  if (waveformInput?.url !== objectUrl) stopWaveform();
-  if (media.readyState < 2 || waveformTimer) return;
+  if (media.readyState < 2 || (waveformTimer && !waveformReleasing)) return;
+  stopWaveform();
   waveformInput = startWaveform();
-  if (!waveformInput) return;
-  const { analyser, context, bins, data } = waveformInput;
-  waveformTimer = setInterval(() => {
-    if (context.state !== "running") return;
-    analyser.getByteFrequencyData(data);
-    const visible = visibleWaveforms();
-    for (let band = 0; band < bins.length - 1; band++) {
-      let peak = 0;
-      for (let bin = bins[band]; bin < bins[band + 1]; bin++) peak = Math.max(peak, data[bin]);
-      const level = (.12 + .88 * peak / 255).toFixed(2);
-      for (const waveform of visible) waveform.children[band].style.setProperty("--level", level);
-    }
-    for (const waveform of visible) waveform.setAttribute("data-live", "");
-  }, 80);
+  waveformRiseAt = performance.now();
+  waveformTimer = setInterval(updateSpectrum, 40);
+  updateSpectrum();
 }
 
 function syncLayout() {
@@ -367,12 +543,17 @@ function syncLayout() {
   miniPlayer.inert = expanded;
   player.inert = mobile.matches && !expanded;
   get("theme-color").content = fullscreen ? "#000000" : expanded ? "#121e31" : "#090d15";
+  clipLibraryDuringRipples();
   scheduleVideoLayout();
   updateWaveform();
 }
 
 function showView(view) {
   if (!mobile.matches || document.body.dataset.view === view) return;
+  if (view === "player") {
+    clearPlayerMorph?.();
+    player.removeAttribute("data-morph-finished");
+  }
   document.body.dataset.view = view;
   syncLayout();
   if (view === "player") player.scrollTop = 0;
@@ -425,15 +606,17 @@ function updateTime() {
 function updatePlayback() {
   const playing = Boolean(current) && !media.paused && !media.ended && !media.error;
   if (!current) setMediaSessionActive(false);
-  setScreenActivity("playback", playing);
+  setScreenActivity("playback", playing, showWakeRipples);
+  if (!playing) clearWakeRipples();
   for (const button of [toggle, miniToggle]) {
     button.firstElementChild.dataset.playing = String(playing);
     button.setAttribute("aria-label", playing ? "一時停止" : "再生");
   }
   updateVideoTools();
-  activeLibraryButton?.parentElement.toggleAttribute("data-playing", playing);
-  queueCurrent.toggleAttribute("data-playing", playing);
-  miniPlayer.toggleAttribute("data-playing", playing);
+  const showCoverPlay = Boolean(current) && !isVideo(current) && !playing;
+  if (!showCoverPlay && document.activeElement === miniCoverPlay) miniToggle.focus({ preventScroll: true });
+  miniCoverPlay.inert = !showCoverPlay;
+  miniCoverPlay.toggleAttribute("data-visible", showCoverPlay);
   videoStage.toggleAttribute("data-ended", isVideo(current) && media.ended);
   scheduleVideoLayout();
   updateWaveform();
@@ -490,7 +673,7 @@ function videoAudioType(track) {
 }
 
 function readMediaMetadata(track, includeArtwork = true) {
-  if (track.format === "m4a") return readMp4Metadata(track.blob);
+  if (track.format === "m4a") return readMp4Metadata(track.blob, includeArtwork);
   return isVideo(track) ? Promise.resolve({}) : readTrackMetadata(track.blob, includeArtwork);
 }
 
@@ -900,24 +1083,12 @@ function updateSelection(anchorQueue = false) {
   }
   document.body.dataset.hasTrack = String(Boolean(current));
   for (const row of folderList.children) row.toggleAttribute("data-current", Boolean(current && row.folder === current.folder));
-  activeLibraryButton = null;
   for (const row of list.children) {
     const button = row.querySelector(".track-select");
     const active = row.track === current;
     row.toggleAttribute("data-current", active);
-    if (active) {
-      button.setAttribute("aria-current", "true");
-      activeLibraryButton = button;
-    } else {
-      button.removeAttribute("aria-current");
-      row.removeAttribute("data-playing");
-    }
-  }
-  if (activeLibraryButton) {
-    const row = activeLibraryButton.parentElement;
-    if (libraryWaveform.parentElement !== row) row.prepend(libraryWaveform);
-  } else {
-    libraryWaveform.remove();
+    if (active) button.setAttribute("aria-current", "true");
+    else button.removeAttribute("aria-current");
   }
   updatePlayback();
   updateTime();
@@ -1017,6 +1188,7 @@ function clearSource(nextIsVideo = false, keepAudioSource = false) {
   clearQueueArtworkMotion();
   clearQueueVideoMotion();
   stopWaveform();
+  for (const waveform of [miniWaveform, queueWaveform]) drawWaveform(waveform, false);
   miniVideo.hidden = true;
   miniVideoTime = -Infinity;
   ++playRequest;
@@ -1527,13 +1699,12 @@ function scrollToRestoredTrack(track) {
   const row = Array.from(list.children).find((item) => item.track === track);
   if (!row || (row === list.firstElementChild && !folderList.childElementCount)) return;
   const scrollArea = libraryScrollArea();
-  const stickyTop = parseFloat(getComputedStyle(librarySearch).top) || 0;
+  const stickyTop = parseFloat(getComputedStyle(libraryHeading).top) || 0;
   const viewportTop = mobile.matches ? library.getBoundingClientRect().top : 0;
-  const rowTop = viewportTop + stickyTop + librarySearch.offsetHeight + 6;
+  const rowTop = viewportTop + stickyTop + libraryHeading.offsetHeight + librarySearch.offsetHeight + 6;
   const target = Math.ceil(row.getBoundingClientRect().top + scrollArea.scrollTop - rowTop);
-  const extra = target - (scrollArea.scrollHeight - scrollArea.clientHeight);
-  if (extra > 0) libraryContent.style.paddingBottom = extra + "px";
-  scrollArea.scrollTop = Math.max(0, target);
+  const maxScroll = scrollArea.scrollHeight - scrollArea.clientHeight;
+  scrollArea.scrollTop = Math.max(0, Math.min(target, maxScroll));
 }
 
 function libraryLayout(folderEdit, addedTrack, addedId, destination = addedTrack?.folder, removal) {
@@ -2301,7 +2472,6 @@ function showFolder(folder) {
   get("folder-back").hidden = !folder;
   get("library-title").tabIndex = -1;
   get("library-title").focus({ preventScroll: true });
-  libraryContent.style.removeProperty("padding-bottom");
   libraryScrollArea().scrollTop = 0;
   search.value = "";
   tellLibrary("");
@@ -2704,7 +2874,7 @@ async function reviewSelectedFiles(event) {
   for (const [index, track] of added.entries()) {
     if (pendingImport !== review || !importReview.open) return;
     const metadata = await (["mp4", "m4v", "mov"].includes(track.format) ? readMp4Metadata(track.blob) : readMediaMetadata(track)).catch(() => null);
-    const cover = isVideo(track) ? await readVideoThumbnail(track.blob).catch(() => null) : metadata?.artwork;
+    const cover = isVideo(track) ? await readVideoThumbnail(track.blob, metadata?.artwork ?? null).catch(() => null) : metadata?.artwork;
     if (pendingImport !== review || !importReview.open) return;
     if (isVideo(track)) track.videoThumbnail = cover;
     const row = review.rows[index];
@@ -3038,15 +3208,48 @@ let playerDrag = null;
 let playerDragFrame = 0;
 let clearPlayerMorph = null;
 
+function createMovingVideo(queued) {
+  const preview = document.createElement("div");
+  preview.className = "moving-video";
+  if (!media.ended && !video.error && video.readyState >= 2 && video.videoWidth && video.videoHeight) {
+    const frame = document.createElement("canvas");
+    const scale = Math.min(1, 416 / Math.max(video.videoWidth, video.videoHeight));
+    frame.width = Math.max(1, Math.round(video.videoWidth * scale));
+    frame.height = Math.max(1, Math.round(video.videoHeight * scale));
+    const context = frame.getContext("2d");
+    if (context && paintVideoFrame(context)) {
+      preview.append(frame);
+      morphVideoPreview = { context, track: current };
+      return preview;
+    }
+  }
+  const poster = queued ? queueArtwork : videoPoster;
+  if (!poster.hidden) {
+    const image = poster.cloneNode();
+    image.removeAttribute("id");
+    preview.append(image);
+  }
+  return preview;
+}
+
 function startPlayerMorph(height) {
-  if (reducedMotion.matches || miniPlayer.hidden || isVideo(current)) return null;
-  const source = player.dataset.queue === "true" ? queueCurrent.querySelector(".thumb") : get("artwork-stage").querySelector(".cover");
-  const target = miniPlayer.querySelector(".thumb");
-  const from = source.getBoundingClientRect();
+  if (reducedMotion.matches || miniPlayer.hidden) return null;
+  const movingVideo = isVideo(current);
+  const queued = player.dataset.queue === "true";
+  const source = queued ? queueVideoSlot : movingVideo ? videoStage : playerCover;
+  const target = miniVideoSlot;
+  const sourceBounds = source.getBoundingClientRect();
+  let from = sourceBounds;
+  if (movingVideo && !queued && video.videoWidth && video.videoHeight) {
+    // Inline video displays its fitted image at the top of a potentially taller slot.
+    const scale = Math.min(sourceBounds.width / video.videoWidth, sourceBounds.height / video.videoHeight);
+    const width = video.videoWidth * scale;
+    from = new DOMRect(sourceBounds.left + (sourceBounds.width - width) / 2, sourceBounds.top, width, video.videoHeight * scale);
+  }
   const to = target.getBoundingClientRect();
   const card = miniPlayer.getBoundingClientRect();
-  if (!from.width || !to.width) return null;
-  const jacket = source.cloneNode(true);
+  if (!from.width || !from.height || !to.width || !to.height) return null;
+  const jacket = movingVideo ? createMovingVideo(queued) : source.cloneNode(true);
   jacket.removeAttribute("id");
   jacket.querySelector("img")?.removeAttribute("id");
   jacket.classList.add("moving-jacket");
@@ -3063,32 +3266,39 @@ function startPlayerMorph(height) {
   player.setAttribute("data-morph", "");
   jacket.getBoundingClientRect();
   return {
-    source, jacket, from, to, card, height, width: player.getBoundingClientRect().width,
+    source, jacket, from, to, card, height, movingVideo, width: player.getBoundingClientRect().width,
     toRadius: parseFloat(getComputedStyle(target).borderTopLeftRadius),
   };
 }
 
 function collapsePlayer(morph) {
-  const { jacket, from, to, card, width, height, toRadius } = morph;
-  const scale = to.width / from.width;
+  const { jacket, from, to, card, width, height, toRadius, movingVideo } = morph;
+  const scale = movingVideo ? 1 : to.width / from.width;
   const radius = getComputedStyle(miniPlayer).borderRadius;
-  const duration = parseFloat(getComputedStyle(player).getPropertyValue("--player-collapse-time"));
+  if (movingVideo) {
+    jacket.style.width = to.width + "px";
+    jacket.style.height = to.height + "px";
+  }
   jacket.style.transform = `translate3d(${to.left}px, ${to.top}px, 0) scale(${scale})`;
   jacket.style.borderRadius = toRadius / scale + "px";
+  jacket.style.opacity = "0";
   player.style.setProperty("--player-drag", card.top + "px");
   player.style.setProperty("--morph-left", card.left + "px");
   player.style.setProperty("--morph-right", (width - card.right) + "px");
   player.style.setProperty("--morph-bottom", (height - card.height) + "px");
   player.style.setProperty("--morph-radius", radius);
   player.style.setProperty("--morph-opacity", "1");
-  const timer = setTimeout(() => endPlayerMorph(morph), duration + 20);
-  clearPlayerMorph = () => {
-    clearTimeout(timer);
-    endPlayerMorph(morph);
+  const finish = () => {
+    if (clearPlayerMorph === finish) endPlayerMorph(morph);
   };
+  clearPlayerMorph = finish;
+  const animations = [...jacket.getAnimations(), ...player.getAnimations()];
+  Promise.allSettled(animations.map((animation) => animation.finished)).then(finish);
 }
 
 function endPlayerMorph(morph) {
+  player.setAttribute("data-morph-finished", "");
+  morphVideoPreview = null;
   morph.jacket.remove();
   morph.source.removeAttribute("data-moving");
   document.body.removeAttribute("data-player-morph");
@@ -3097,6 +3307,7 @@ function endPlayerMorph(morph) {
     player.style.removeProperty(property);
   }
   clearPlayerMorph = null;
+  updateWaveform();
 }
 
 function paintPlayerDrag() {
@@ -3467,6 +3678,7 @@ toggle.addEventListener("click", () => {
   togglePlayback();
 });
 miniToggle.addEventListener("click", togglePlayback);
+miniCoverPlay.addEventListener("click", togglePlayback);
 seek.addEventListener("input", () => {
   if (!seek.disabled) {
     playbackTracking = true;
@@ -3530,6 +3742,20 @@ function scheduleVideoLayout() {
   videoLayoutFrame = requestAnimationFrame(updateVideoLayout);
 }
 
+function paintVideoFrame(context) {
+  const { width, height } = context.canvas;
+  const scale = Math.min(width / video.videoWidth, height / video.videoHeight);
+  const frameWidth = video.videoWidth * scale;
+  const frameHeight = video.videoHeight * scale;
+  try {
+    context.clearRect(0, 0, width, height);
+    context.drawImage(video, (width - frameWidth) / 2, (height - frameHeight) / 2, frameWidth, frameHeight);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function paintMiniVideo() {
   cancelAnimationFrame(miniVideoFrame);
   miniVideoFrame = 0;
@@ -3546,17 +3772,11 @@ function paintMiniVideo() {
   const time = video.currentTime;
   const now = performance.now();
   if (miniVideo.hidden || (time !== miniVideoTime && (video.paused || now - miniVideoDrawTime >= 30))) {
-    const scale = Math.min(miniVideo.width / video.videoWidth, miniVideo.height / video.videoHeight);
-    const width = video.videoWidth * scale;
-    const height = video.videoHeight * scale;
-    try {
-      miniVideoContext.clearRect(0, 0, miniVideo.width, miniVideo.height);
-      miniVideoContext.drawImage(video, (miniVideo.width - width) / 2, (miniVideo.height - height) / 2, width, height);
-      miniVideo.hidden = false;
+    miniVideo.hidden = !paintVideoFrame(miniVideoContext);
+    if (!miniVideo.hidden) {
       miniVideoTime = time;
       miniVideoDrawTime = now;
-    } catch {
-      miniVideo.hidden = true;
+      if (morphVideoPreview?.track === current) paintVideoFrame(morphVideoPreview.context);
     }
   }
   if (!video.paused) miniVideoFrame = requestAnimationFrame(paintMiniVideo);
@@ -3589,10 +3809,14 @@ if (typeof ResizeObserver === "function") {
 window.addEventListener("resize", () => {
   clearQueueArtworkMotion();
   clearQueueVideoMotion();
+  clearPlayerMorph?.();
   updateQueueViewport();
   scheduleVideoLayout();
 });
-reducedMotion.addEventListener("change", updateWaveform);
+reducedMotion.addEventListener("change", () => {
+  updateWaveform();
+  clearWakeRipples();
+});
 
 function updateVideoTools() {
   videoFullscreen.disabled = !isVideo(current) || video.readyState < 1 || !video.videoWidth;
@@ -3824,6 +4048,7 @@ onActiveMedia("error", () => {
 document.addEventListener("visibilitychange", () => {
   updateWaveform();
   if (document.hidden) {
+    clearWakeRipples();
     hidePlaybackUntilReturn();
     syncCompanionVideo();
   } else refreshPlaybackOnReturn();

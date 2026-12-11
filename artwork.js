@@ -1,51 +1,68 @@
 "use strict";
 
-async function readVideoThumbnail(blob) {
+async function readVideoThumbnail(blob, cover) {
+  if (cover === undefined && /^video\/(mp4|quicktime)$/.test(blob.type)) {
+    cover = (await readMp4Metadata(blob).catch(() => null))?.artwork;
+  }
+  if (cover) return cover;
   const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
   video.preload = "auto";
+  video.className = "thumbnail-source";
+  video.setAttribute("aria-hidden", "true");
   const url = URL.createObjectURL(blob);
   try {
+    document.body.append(video);
     const canvas = document.createElement("canvas");
     const context = canvas.getContext("2d");
     if (!context) return null;
     const frame = await new Promise((resolve) => {
       let settled = false;
-      let sampleTime = 0;
-      function finish(capture) {
+      let hasFrame = false;
+      function capture() {
+        if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return false;
+        try {
+          context.drawImage(video, 0, 0, canvas.width, canvas.height);
+          hasFrame = true;
+        } catch {
+          return false;
+        }
+        return true;
+      }
+      function finish() {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (!capture || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
-          resolve(null);
-          return;
-        }
+        clearTimeout(decodeTimer);
+        video.pause();
+        resolve(hasFrame ? canvas : null);
+      }
+      const timer = setTimeout(finish, 5000);
+      // Some iPhone imports only decode their first frame after muted playback starts.
+      const decodeTimer = setTimeout(() => {
+        if (!hasFrame) video.play().catch(() => {});
+      }, 500);
+      function acceptFirstFrame() {
+        if (settled || hasFrame || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
         const scale = Math.min(1, 320 / Math.max(video.videoWidth, video.videoHeight));
         canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
         canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-        try {
-          context.drawImage(video, 0, 0, canvas.width, canvas.height);
-          resolve(canvas);
-        } catch {
-          resolve(null);
-        }
+        if (!capture()) return finish();
+        video.pause();
+        const sampleTime = Number.isFinite(video.duration) ? Math.min(2, video.duration / 5) : 0;
+        if (sampleTime <= .05 || video.currentTime >= sampleTime - .03) return finish();
+        try { video.currentTime = sampleTime; }
+        catch { finish(); }
       }
-      const timer = setTimeout(() => finish(!video.seeking), 5000);
-      video.addEventListener("loadedmetadata", () => {
-        if (Number.isFinite(video.duration) && video.duration > 0.25) {
-          sampleTime = Math.min(2, video.duration / 5);
-          try { video.currentTime = sampleTime; }
-          catch { sampleTime = 0; }
-        }
-      }, { once: true });
-      video.addEventListener("loadeddata", () => {
-        if (!sampleTime || (!video.seeking && video.currentTime >= sampleTime - 0.03)) finish(true);
-      });
+      video.addEventListener("loadeddata", acceptFirstFrame);
+      video.addEventListener("playing", acceptFirstFrame);
       video.addEventListener("seeked", () => {
-        if (video.readyState >= 2) finish(true);
+        if (settled) return;
+        capture();
+        finish();
       }, { once: true });
-      video.addEventListener("error", () => finish(false), { once: true });
+      video.addEventListener("error", finish, { once: true });
       video.src = url;
       video.load();
     });
@@ -53,6 +70,7 @@ async function readVideoThumbnail(blob) {
   } finally {
     video.removeAttribute("src");
     video.load();
+    video.remove();
     URL.revokeObjectURL(url);
   }
 }
@@ -79,7 +97,7 @@ async function findMp4Box(file, start, end, wanted) {
   return null;
 }
 
-async function readMp4Metadata(file) {
+async function readMp4Metadata(file, includeArtwork = true) {
   const metadata = {};
   const movie = await findMp4Box(file, 0, file.size, "moov");
   if (!movie) return metadata;
@@ -98,6 +116,15 @@ async function readMp4Metadata(file) {
       const type = new DataView(payload).getUint32(0);
       if (type !== 1 && type !== 2) continue;
       metadata[key] = new TextDecoder(type === 2 ? "utf-16be" : "utf-8").decode(payload.slice(8)).trim().slice(0, 300);
+    }
+  }
+  if (includeArtwork) {
+    const cover = await findMp4Box(file, items.start, items.end, "covr");
+    const data = cover && await findMp4Box(file, cover.start, cover.end, "data");
+    if (data && data.end - data.start > 8 && data.end - data.start <= MAX_TAG_SIZE) {
+      const header = new DataView(await file.slice(data.start, data.start + 4).arrayBuffer());
+      const type = { 13: "image/jpeg", 14: "image/png" }[header.getUint32(0)];
+      if (type) metadata.artwork = file.slice(data.start + 8, data.end, type);
     }
   }
   return metadata;

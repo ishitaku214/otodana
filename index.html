@@ -10,13 +10,13 @@
   <link rel="icon" href="icon-192.png?v=40">
   <link rel="apple-touch-icon" href="icon-192.png?v=40">
   <link rel="manifest" href="manifest.webmanifest?v=40">
-  <link rel="stylesheet" href="style.css?v=90">
+  <link rel="stylesheet" href="style.css?v=91">
   <script src="storage.js?v=70" defer></script>
-  <script src="artwork.js?v=50" defer></script>
+  <script src="artwork.js?v=91" defer></script>
   <script src="queue.js?v=89" defer></script>
   <script src="download.js?v=80" defer></script>
   <script src="pc-transfer.js?v=80" defer></script>
-  <script src="app.js?v=90" defer></script>
+  <script src="app.js?v=91" defer></script>
 </head>
 <body data-view="library">
   <svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -48,29 +48,30 @@
   </svg>
   <main class="layout">
     <section id="library" aria-labelledby="library-title">
+      <div id="library-wake-ripples" class="wake-ripples" aria-hidden="true"></div>
       <div id="library-content">
         <div class="library-heading">
           <button type="button" id="folder-back" hidden>‹ ライブラリ</button>
           <div class="library-title-row">
             <h1 id="library-title" tabindex="-1">ライブラリ</h1>
-            <span id="app-version" aria-label="バージョン90">v90</span>
+            <span id="app-version" aria-label="バージョン91">v91</span>
           </div>
-          <div class="library-summary">
-            <span id="track-count">0 曲</span>
-            <span id="storage-summary" hidden></span>
-            <div class="library-summary-tools">
-              <button type="button" id="add-tracks" class="library-icon" aria-label="曲を追加" aria-haspopup="dialog" aria-controls="add-dialog">
-                <svg class="ui-icon" aria-hidden="true"><use href="#icon-add-music"/></svg>
-              </button>
-              <button type="button" id="library-settings" class="library-icon" aria-label="ライブラリの設定" aria-haspopup="dialog" aria-controls="track-menu">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="m10 3-.5 2.2-1.6.9-2.2-.7-2 3.4 1.7 1.6v1.8l-1.7 1.6 2 3.5 2.2-.7 1.6.9.5 2.3h4l.5-2.3 1.6-.9 2.2.7 2-3.5-1.7-1.6v-1.8l1.7-1.6-2-3.4-2.2.7-1.6-.9L14 3Z"/><circle cx="12" cy="11.4" r="3.1"/>
-                </svg>
-              </button>
-            </div>
-          </div>
-          <h2 id="selection-title" hidden></h2>
         </div>
+        <div class="library-summary">
+          <span id="track-count">0 曲</span>
+          <span id="storage-summary" hidden></span>
+          <div class="library-summary-tools">
+            <button type="button" id="add-tracks" class="library-icon" aria-label="曲を追加" aria-haspopup="dialog" aria-controls="add-dialog">
+              <svg class="ui-icon" aria-hidden="true"><use href="#icon-add-music"/></svg>
+            </button>
+            <button type="button" id="library-settings" class="library-icon" aria-label="ライブラリの設定" aria-haspopup="dialog" aria-controls="track-menu">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m10 3-.5 2.2-1.6.9-2.2-.7-2 3.4 1.7 1.6v1.8l-1.7 1.6 2 3.5 2.2-.7 1.6.9.5 2.3h4l.5-2.3 1.6-.9 2.2.7 2-3.5-1.7-1.6v-1.8l1.7-1.6-2-3.4-2.2.7-1.6-.9L14 3Z"/><circle cx="12" cy="11.4" r="3.1"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <h2 id="selection-title" hidden></h2>
         <div class="library-search">
           <label class="search">
             <span class="search-symbol" aria-hidden="true"></span>
@@ -96,21 +97,25 @@
             </button>
           </div>
         </div>
-        <ul id="folders" class="tracks" aria-label="フォルダ"></ul>
-        <div id="empty-library" class="empty">
-          <span class="empty-art thumb" aria-hidden="true"></span>
-          <h2 id="empty-title">曲がありません</h2>
-          <p id="empty-help">「♪」からiCloud Driveなどの音楽や動画を追加できます。</p>
-        </div>
-        <div class="library-track-area">
-          <ol id="tracks" class="tracks" aria-label="取り込んだ曲"></ol>
-          <div id="library-insert-lines" aria-hidden="true"></div>
+        <div id="library-items">
+          <ul id="folders" class="tracks" aria-label="フォルダ"></ul>
+          <div id="empty-library" class="empty">
+            <span class="empty-art thumb" aria-hidden="true"></span>
+            <h2 id="empty-title">曲がありません</h2>
+            <p id="empty-help">「♪」からiCloud Driveなどの音楽や動画を追加できます。</p>
+          </div>
+          <div class="library-track-area">
+            <ol id="tracks" class="tracks" aria-label="取り込んだ曲"></ol>
+            <div id="library-insert-lines" aria-hidden="true"></div>
+          </div>
         </div>
       </div>
     </section>
 
     <section id="player" aria-label="再生画面">
-      <div id="player-backdrop" aria-hidden="true"></div>
+      <div id="player-backdrop" aria-hidden="true">
+        <div id="player-wake-ripples" class="wake-ripples"></div>
+      </div>
       <div class="player-header" id="player-header">
         <span class="drag-handle" aria-hidden="true"></span>
         <button type="button" id="library-tab" class="back"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12.5 4-6 6 6 6"/></svg>ライブラリ</button>
@@ -192,6 +197,7 @@
       </span>
       <span class="mini-text"><span id="mini-title"></span><span id="mini-artist"></span></span>
     </button>
+    <button type="button" id="mini-cover-play" aria-label="ジャケットから再生" inert><span class="glyph play-glyph" aria-hidden="true"></span></button>
     <button type="button" id="mini-toggle" aria-label="再生"><span class="glyph play-glyph" aria-hidden="true"></span></button>
     <button type="button" id="mini-next" aria-label="次の曲"><span class="glyph next" aria-hidden="true"></span></button>
     <span class="mini-progress" aria-hidden="true"></span>
