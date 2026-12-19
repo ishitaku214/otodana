@@ -51,7 +51,9 @@ const searchSuggestions = get("search-suggestions");
 const seek = get("seek");
 const toggle = get("toggle");
 const miniToggle = get("mini-toggle");
-const miniCoverPlay = get("mini-cover-play");
+const startupResume = get("startup-resume");
+const playerOptions = get("player-options");
+const playerOptionsDialog = get("player-options-dialog");
 const miniPlayer = get("mini-player");
 const player = get("player");
 const queueToggle = get("queue-toggle");
@@ -176,7 +178,6 @@ let videoPointer;
 let previousVideoTap;
 let landscapeLocked = false;
 let resumePosition = null;
-let playbackSnapshot = null;
 let playbackTracking = false;
 let lastCheckpoint = 0;
 const marqueeRows = new WeakMap();
@@ -430,7 +431,10 @@ function startWaveform() {
       for (const track of stream.getVideoTracks()) track.stop();
     }
     const audioTracks = stream?.getAudioTracks();
-    if (audioTracks && !audioTracks.length) return;
+    if (audioTracks && !audioTracks.length) {
+      for (const track of stream.getTracks()) track.stop();
+      return;
+    }
     const source = adjusted ? volumeGain : context.createMediaStreamSource(new MediaStream(audioTracks));
     source.connect(analyser);
     if (!adjusted) context.resume().catch(() => {});
@@ -479,17 +483,12 @@ function updateSpectrum() {
   const rise = Math.min(1, (now - waveformRiseAt) / 260);
   if (live) waveformInput.analyser.getByteFrequencyData(waveformInput.data);
   for (let band = 0; band < spectrumBandCount; band++) {
-    let next;
+    let next = 0;
     if (live) {
       const { bins, data } = waveformInput;
       let energy = 0;
       for (let bin = bins[band]; bin < bins[band + 1]; bin++) energy = Math.max(energy, data[bin]);
       next = (energy / 255) ** 1.45;
-    } else {
-      const position = band / (spectrumBandCount - 1);
-      next = (.58 - position * .26) *
-        (.27 + .73 * Math.sin(now / 240 - band * .34) ** 2) *
-        (.48 + .52 * Math.cos(now / 510 + band * .71) ** 2);
     }
     next *= rise;
     const level = spectrumLevels[band];
@@ -531,6 +530,10 @@ function updateWaveform() {
   if (media.readyState < 2 || (waveformTimer && !waveformReleasing)) return;
   stopWaveform();
   waveformInput = startWaveform();
+  if (!waveformInput) {
+    for (const waveform of targets) drawWaveform(waveform, false);
+    return;
+  }
   waveformRiseAt = performance.now();
   waveformTimer = setInterval(updateSpectrum, 40);
   updateSpectrum();
@@ -613,10 +616,6 @@ function updatePlayback() {
     button.setAttribute("aria-label", playing ? "一時停止" : "再生");
   }
   updateVideoTools();
-  const showCoverPlay = Boolean(current) && !isVideo(current) && !playing;
-  if (!showCoverPlay && document.activeElement === miniCoverPlay) miniToggle.focus({ preventScroll: true });
-  miniCoverPlay.inert = !showCoverPlay;
-  miniCoverPlay.toggleAttribute("data-visible", showCoverPlay);
   videoStage.toggleAttribute("data-ended", isVideo(current) && media.ended);
   scheduleVideoLayout();
   updateWaveform();
@@ -639,31 +638,49 @@ function trackVolumeDb(track) {
   return Number.isInteger(value) && Math.abs(value) <= 5 ? value : 0;
 }
 
-function preferredAudio(track) {
-  if (desktopPlayback) return audio;
-  if (document.hidden) {
-    // Continue using the same element on the lock screen when it can still play.
-    return media === adjustedAudio && volumeContext?.state === "running" ? adjustedAudio : audio;
+function prepareAdjustedAudio() {
+  if (volumeGain) return true;
+  if (typeof AudioContext !== "function") return false;
+  try {
+    volumeContext ??= new AudioContext();
+    const gain = volumeContext.createGain();
+    volumeContext.createMediaElementSource(adjustedAudio).connect(gain);
+    gain.connect(volumeContext.destination);
+    volumeGain = gain;
+    volumeContext.addEventListener("statechange", () => {
+      // Keep lock-screen playback on the native element if WebKit suspends Web Audio.
+      if (document.hidden && volumeContext.state === "suspended" &&
+          media === adjustedAudio && !media.paused && !media.ended && !playbackPageLeaving) {
+        switchAudioElement(audio);
+        play(true);
+      }
+    });
+    return true;
+  } catch {
+    return false;
   }
-  if (!trackVolumeDb(track)) return audio;
-  if (!volumeGain && typeof AudioContext === "function") {
-    try {
-      volumeContext ??= new AudioContext();
-      const gain = volumeContext.createGain();
-      volumeContext.createMediaElementSource(adjustedAudio).connect(gain);
-      gain.connect(volumeContext.destination);
-      volumeGain = gain;
-    } catch {
-      return audio;
-    }
-  }
-  return volumeGain ? adjustedAudio : audio;
 }
 
-function applyTrackVolume() {
+function switchAudioElement(next) {
+  const previous = media;
+  resumePosition ??= previous.currentTime;
+  stopWaveform();
+  media = next;
+  previous.pause();
+  previous.removeAttribute("src");
+  previous.load();
+  media.src = objectUrl;
+}
+
+function applyTrackVolume(smooth = false) {
   const gain = 10 ** (trackVolumeDb(current) / 20);
-  if (desktopPlayback) audio.volume = video.volume = desktopPlaybackVolume * gain;
-  if (volumeGain) volumeGain.gain.value = gain;
+  audio.volume = video.volume = desktopPlayback ? desktopPlaybackVolume * gain : Math.min(1, gain);
+  if (volumeGain) {
+    const now = volumeContext.currentTime;
+    volumeGain.gain.cancelScheduledValues(now);
+    if (smooth) volumeGain.gain.setTargetAtTime(gain, now, .018);
+    else volumeGain.gain.setValueAtTime(gain, now);
+  }
 }
 
 function videoAudioType(track) {
@@ -1074,6 +1091,11 @@ function updateSelection(anchorQueue = false) {
   miniPlayer.toggleAttribute("data-video", currentIsVideo);
   miniPlayer.hidden = !current;
   queueToggle.hidden = !current;
+  playerOptions.hidden = !current;
+  if (playerOptionsDialog.open) {
+    if (current) renderPlayerOptions();
+    else playerOptionsDialog.close();
+  }
   shuffleToggle.setAttribute("aria-pressed", String(queue.shuffled));
   repeatToggle.setAttribute("aria-pressed", String(queue.repeat));
   repeatToggle.disabled = shuffleToggle.disabled = !current;
@@ -1096,18 +1118,37 @@ function updateSelection(anchorQueue = false) {
   rememberPlayback(true);
 }
 
-async function play() {
+async function play(useNativeAudio = false) {
+  startupResume.hidden = true;
   playbackTracking = true;
   const request = ++playRequest;
   tellPlayer("");
+  let audioStartTimeout;
+  let volumeStartFailed = false;
   try {
+    if (!useNativeAudio && !desktopPlayback && !document.hidden && media === audio && prepareAdjustedAudio()) {
+      switchAudioElement(adjustedAudio);
+      applyTrackVolume();
+    }
     if (media.error) media.load();
     applyResumePosition();
-    const volumeReady = media === adjustedAudio && volumeContext.state !== "running" ? volumeContext.resume() : undefined;
+    const usingGraph = media === adjustedAudio;
+    const volumeReady = usingGraph && volumeContext.state !== "running" ? Promise.race([
+      volumeContext.resume(),
+      new Promise((_, reject) => {
+        audioStartTimeout = setTimeout(() => reject(new Error("Web Audio did not start")), 1200);
+      }),
+    ]).catch((error) => {
+      volumeStartFailed = true;
+      throw error;
+    }) : undefined;
     const started = media.play();
     syncCompanionVideo();
     await Promise.all([started, volumeReady]);
-    if (request === playRequest) updatePlayback();
+    if (request === playRequest) {
+      if (usingGraph && volumeContext.state !== "running") throw new Error("Web Audio is not running");
+      updatePlayback();
+    }
   } catch (error) {
     if (request !== playRequest) return;
     if (companionVideoUrl && media.error) {
@@ -1125,18 +1166,17 @@ async function play() {
       updatePlayback();
       return;
     }
-    if (media === adjustedAudio && volumeContext.state !== "running") {
-      const position = resumePosition ?? media.currentTime;
-      const recorded = recordedCurrent;
-      loadTrack(current, position, false, true);
-      recordedCurrent = recorded;
-      return play();
+    if (media === adjustedAudio && (volumeStartFailed || volumeContext.state !== "running" || error.name === "NotAllowedError")) {
+      switchAudioElement(audio);
+      return play(true);
     }
     tellPlayer(error.name === "NotAllowedError"
       ? "再生ボタンを押して再生を始めてください。"
       : playbackError());
     setMediaSessionActive(false);
     updatePlayback();
+  } finally {
+    clearTimeout(audioStartTimeout);
   }
 }
 
@@ -1341,13 +1381,9 @@ function selectTrack(track, followQueue = false, scope, query = "", automatic = 
     queue.start(scope ?? folder?.tracks ?? rootTracks(), track);
   }
   const changed = current !== track;
-  const audioChanged = !changed && !followQueue && media !== video && preferredAudio(track) !== media;
   backgroundAdvance = null;
-  if (changed || audioChanged) {
-    const position = audioChanged && !media.ended ? resumePosition ?? media.currentTime : null;
-    const recorded = audioChanged && recordedCurrent;
-    loadTrack(track, position, automatic);
-    recordedCurrent = recorded;
+  if (changed) {
+    loadTrack(track, null, automatic);
   } else if (media.ended || followQueue) {
     restartTrackPlayback();
   }
@@ -1364,10 +1400,12 @@ function selectTrack(track, followQueue = false, scope, query = "", automatic = 
   if (!playBeforeRender) play();
 }
 
-function loadTrack(track, position = null, automatic = false, useDefaultAudio = false) {
+function loadTrack(track, position = null, automatic = false) {
+  if (track !== current) startupResume.hidden = true;
   const videoTrack = isVideo(track);
   const audioType = videoAudioType(track);
-  const nextMedia = videoTrack && !audioType ? video : useDefaultAudio ? audio : preferredAudio(track);
+  const nextMedia = videoTrack && !audioType ? video
+    : !desktopPlayback && volumeContext?.state === "running" ? adjustedAudio : audio;
   const keepAudioSource = automatic && media !== video && nextMedia === media && Boolean(objectUrl);
   const previousUrl = keepAudioSource ? objectUrl : null;
   if (current !== track || position === null) playCounted = false;
@@ -1478,7 +1516,16 @@ function hidePlaybackUntilReturn() {
 
 function refreshPlaybackOnReturn() {
   if (playbackPageLeaving || document.hidden) return;
+  if (media === adjustedAudio && !media.paused && !media.ended && volumeContext.state === "suspended") play();
   resumeAudioOnReturn();
+  if (media === audio && !media.paused && !media.ended && volumeGain) {
+    const request = playRequest;
+    // Keep native audio going until Web Audio can take over on return.
+    volumeContext.resume().then(() => {
+      if (request === playRequest && !document.hidden && media === audio &&
+          !media.paused && !media.ended && volumeContext.state === "running") play();
+    }).catch(() => {});
+  }
   syncCompanionVideo();
   updateTime();
   if (playbackReturnFrame || !document.body.hasAttribute("data-playback-restoring")) return;
@@ -1566,27 +1613,23 @@ function saveHistory() {
   }
 }
 
-function rememberPlayback(updateQueue = false) {
+function rememberPlayback(clearUnavailable = false) {
   if (!playbackTracking) return;
   try {
     if (current?.id === undefined || current.busy === "delete") {
-      if (updateQueue) {
-        playbackSnapshot = null;
+      if (clearUnavailable) {
         localStorage.removeItem(playbackKey);
       }
       return;
     }
-    if (updateQueue || playbackSnapshot?.id !== current.id) {
-      const ids = (entries) => entries.flatMap((track) => track.id === undefined ? [] : [track.id]);
-      playbackSnapshot = {
-        id: current.id, query: playbackQuery, scope: ids(queue.scope),
-        previous: ids(queue.previous), upcoming: ids(queue.upcoming),
-        shuffled: queue.shuffled, repeat: queue.repeat,
-      };
-    }
+    // Always checkpoint the actual queue, including changes made while paused.
+    const ids = (entries) => entries.flatMap((track) => track.id === undefined ? [] : [track.id]);
     const position = resumePosition ?? (media.ended || !Number.isFinite(media.currentTime) ? 0 : media.currentTime);
     localStorage.setItem(playbackKey, JSON.stringify({
-      ...playbackSnapshot, position, recorded: recordedCurrent, counted: playCounted && !media.ended,
+      id: current.id, query: playbackQuery, scope: ids(queue.scope),
+      previous: ids(queue.previous), upcoming: ids(queue.upcoming),
+      shuffled: queue.shuffled, repeat: queue.repeat, queueOrderVersion: 1,
+      position, recorded: recordedCurrent, counted: playCounted && !media.ended,
     }));
     lastCheckpoint = performance.now();
   } catch {
@@ -1611,18 +1654,40 @@ function restorePlayback(saved) {
   queue.shuffled = state.shuffled === true;
   queue.repeat = state.repeat === true;
   const scope = resolve(state.scope);
-  if (scope.includes(track)) {
+  if ([state.scope, state.previous, state.upcoming].every(Array.isArray)) {
     queue.scope = scope;
     queue.previous = resolve(state.previous);
     queue.upcoming = resolve(state.upcoming);
+    if (scope.length) playbackFolder = scope[0].folder ?? null;
+    if (queue.shuffled && state.queueOrderVersion !== 1) restoreLegacyShuffleOrder();
   } else {
-    queue.start(playbackFolder?.tracks ?? rootTracks(), track);
+    const available = scope.includes(track) ? scope : matchingTracks(playbackFolder?.tracks ?? rootTracks(), playbackQuery);
+    queue.start(available.includes(track) ? available : [track], track);
   }
   loadTrack(track, Number.isFinite(state.position) ? Math.max(0, state.position) : 0);
+  startupResume.hidden = false;
   recordedCurrent = state.recorded === true && queue.history.at(-1) === track;
   // Older versions already counted a track when it started.
   playCounted = state.counted ?? (state.recorded === true && state.position > 0);
+  playbackTracking = true;
+  rememberPlayback(true);
   return track;
+}
+
+function restoreLegacyShuffleOrder() {
+  // Older checkpoints may have an enabled shuffle flag with an unshuffled queue.
+  // Repair that specific case once, keeping the saved set of upcoming tracks.
+  const original = queue.upcoming.slice();
+  if (original.length < 2) return;
+  const order = new Map(queue.scope.map((track, index) => [track, index]));
+  const sorted = original.every((track, index) =>
+    order.has(track) && (!index || order.get(original[index - 1]) < order.get(track)));
+  if (!sorted) return;
+  queue.shuffleUpcoming();
+  if (queue.upcoming.every((track, index) => track === original[index])) {
+    const other = 1 + Math.floor(Math.random() * (original.length - 1));
+    [queue.upcoming[0], queue.upcoming[other]] = [queue.upcoming[other], queue.upcoming[0]];
+  }
 }
 
 function applyResumePosition() {
@@ -3561,11 +3626,51 @@ detailsDialog.addEventListener("cancel", (event) => {
 });
 get("details-cancel").addEventListener("click", () => detailsDialog.close());
 function renderDetailsVolume(draft) {
-  const { volumeDb } = draft;
-  get("details-volume-value").value = (volumeDb > 0 ? "+" : "") + volumeDb + " dB";
-  get("details-volume-down").disabled = volumeDb <= -5;
-  get("details-volume-up").disabled = volumeDb >= 5;
+  renderVolumeStepper("details", draft.volumeDb);
 }
+
+function renderVolumeStepper(prefix, volumeDb, disabled = false) {
+  get(prefix + "-volume-value").value = (volumeDb > 0 ? "+" : "") + volumeDb + " dB";
+  get(prefix + "-volume-down").disabled = disabled || volumeDb <= -5;
+  get(prefix + "-volume-up").disabled = disabled || volumeDb >= 5;
+}
+
+function renderPlayerOptions() {
+  get("player-options-track").textContent = trackTitle(current);
+  renderVolumeStepper("player", trackVolumeDb(current), Boolean(current.busy));
+}
+
+playerOptions.addEventListener("click", () => {
+  if (!current || playerOptionsDialog.open) return;
+  get("player-options-message").textContent = "";
+  renderPlayerOptions();
+  playerOptionsDialog.showModal();
+});
+
+for (const [id, increment] of [["player-volume-down", -1], ["player-volume-up", 1]]) {
+  get(id).addEventListener("click", async () => {
+    const track = current;
+    if (!track || track.busy || !playerOptionsDialog.open) return;
+    const volumeDb = Math.max(-5, Math.min(5, trackVolumeDb(track) + increment));
+    if (volumeDb === trackVolumeDb(track)) return;
+    track.edits = { ...track.edits, volumeDb };
+    applyTrackVolume(true);
+    renderPlayerOptions();
+    const message = get("player-options-message");
+    message.textContent = "";
+    if (track.id === undefined) return;
+    try {
+      await trackStore.updateDetails(database, track.id, (details) => {
+        details.edits = { ...details.edits, volumeDb };
+      });
+    } catch {
+      if (current === track && trackVolumeDb(track) === volumeDb) {
+        message.textContent = "音量の変更を端末に保存できませんでした。";
+      }
+    }
+  });
+}
+
 for (const [id, increment] of [["details-volume-down", -1], ["details-volume-up", 1]]) {
   get(id).addEventListener("click", () => {
     if (!detailsDraft || detailsDraft.saving) return;
@@ -3678,7 +3783,12 @@ toggle.addEventListener("click", () => {
   togglePlayback();
 });
 miniToggle.addEventListener("click", togglePlayback);
-miniCoverPlay.addEventListener("click", togglePlayback);
+startupResume.addEventListener("click", () => {
+  if (startupResume.hidden || !current) return;
+  showView("player");
+  toggle.focus({ preventScroll: true });
+  play();
+});
 seek.addEventListener("input", () => {
   if (!seek.disabled) {
     playbackTracking = true;
