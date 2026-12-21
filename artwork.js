@@ -1,10 +1,11 @@
 "use strict";
 
-async function readVideoThumbnail(blob, cover) {
+async function readVideoThumbnail(blob, cover, signal) {
   if (cover === undefined && /^video\/(mp4|quicktime)$/.test(blob.type)) {
     cover = (await readMp4Metadata(blob).catch(() => null))?.artwork;
   }
   if (cover) return cover;
+  if (signal?.aborted) return null;
   const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
@@ -35,8 +36,9 @@ async function readVideoThumbnail(blob, cover) {
         settled = true;
         clearTimeout(timer);
         clearTimeout(decodeTimer);
+        signal?.removeEventListener("abort", finish);
         video.pause();
-        resolve(hasFrame ? canvas : null);
+        resolve(hasFrame && !signal?.aborted ? canvas : null);
       }
       const timer = setTimeout(finish, 5000);
       // Some iPhone imports only decode their first frame after muted playback starts.
@@ -63,15 +65,38 @@ async function readVideoThumbnail(blob, cover) {
         finish();
       }, { once: true });
       video.addEventListener("error", finish, { once: true });
+      signal?.addEventListener("abort", finish, { once: true });
       video.src = url;
       video.load();
     });
-    return frame ? await new Promise((resolve) => frame.toBlob(resolve, "image/jpeg", .82)) : null;
+    const thumbnail = frame ? await new Promise((resolve) => frame.toBlob(resolve, "image/jpeg", .82)) : null;
+    canvas.width = canvas.height = 0;
+    return thumbnail;
   } finally {
     video.removeAttribute("src");
     video.load();
     video.remove();
     URL.revokeObjectURL(url);
+  }
+}
+
+function captureVideoThumbnail(video) {
+  if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return Promise.resolve(null);
+  const canvas = document.createElement("canvas");
+  const scale = Math.min(1, 320 / Math.max(video.videoWidth, video.videoHeight));
+  canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+  canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+  try {
+    const context = canvas.getContext("2d");
+    if (!context) return Promise.resolve(null);
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    return new Promise((resolve) => canvas.toBlob((thumbnail) => {
+      canvas.width = canvas.height = 0;
+      resolve(thumbnail);
+    }, "image/jpeg", .82));
+  } catch {
+    canvas.width = canvas.height = 0;
+    return Promise.resolve(null);
   }
 }
 

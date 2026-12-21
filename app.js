@@ -128,13 +128,12 @@ const playbackKey = "otodana-playback-checkpoint";
 let database = null;
 let current = null;
 let objectUrl = null;
-let companionVideoUrl = null;
-let companionDriftSince = null;
 const audioUnsupportedVideos = new WeakSet();
 let artworkUrl = null;
 let artworkTrack = null;
 let artworkRequest = 0;
 let playRequest = 0;
+let playbackRequested = false;
 let backgroundAdvance = null;
 let playbackReturnFrame = 0;
 let menuTrack = null;
@@ -151,10 +150,12 @@ let searchSuggestionsOpen = false;
 let recordedCurrent = false;
 let playCounted = false;
 let playSegmentStart = null;
+let videoHandoffSegment = null;
 let backdrop = null;
 let importQueue = Promise.resolve();
 let pendingImport = null;
 let previewQueue = Promise.resolve();
+let thumbnailDecode;
 let thumbnailCleanupTimer;
 let thumbnailOrder = 0;
 let saveToastTimer;
@@ -308,7 +309,8 @@ function showWakeRipples(locked, checkPlayback) {
   const oldDiameter = Math.max(116, Math.min(252, Math.min(innerWidth, innerHeight) * .42));
   // Keep the expansion slower even though the rings now travel much farther.
   const durationScale = (2 / 1.5) * innerHeight / oldDiameter;
-  const count = Math.random() < .5 ? 4 : 5;
+  const videoPlaying = mobile.matches && isVideo(current) && !media.paused;
+  const count = videoPlaying ? 2 : Math.random() < .5 ? 4 : 5;
   const first = Math.floor(Math.random() * 4);
   for (let index = 0; index < count; index++) {
     const position = (first + index) % 4;
@@ -317,7 +319,7 @@ function showWakeRipples(locked, checkPlayback) {
     point.style.left = (index === 4 ? 38 + Math.random() * 24 : 5 + position % 2 * 78 + Math.random() * 12) + "%";
     point.style.top = (index === 4 ? 42 + Math.random() * 14 : 6 + Math.floor(position / 2) * 55 + Math.random() * 14) + "%";
     const start = Math.round((index + Math.random()) * 5000 / count);
-    for (let wave = 0; wave < 4; wave++) {
+    for (let wave = 0; wave < (videoPlaying ? 2 : 4); wave++) {
       const ring = document.createElement("span");
       ring.style.setProperty("--ripple-delay", (start + wave * 210) + "ms");
       ring.style.setProperty("--ripple-duration", Math.round((960 + wave * 100) * durationScale) + "ms");
@@ -397,7 +399,10 @@ function disconnectWaveformInput() {
   const { source, analyser, stream, context } = waveformInput;
   source.disconnect(analyser);
   for (const track of stream?.getTracks() ?? []) track.stop();
-  if (stream) context.suspend().catch(() => {});
+  if (stream) {
+    context.close().catch(() => {});
+    if (waveformContext === context) waveformContext = undefined;
+  }
   waveformInput = undefined;
 }
 
@@ -417,15 +422,11 @@ function startWaveform() {
   if (typeof AudioContext !== "function") return;
   // Tap the existing gain graph, or capture a copy without rerouting native playback.
   const adjusted = media === adjustedAudio && volumeGain;
+  if (mobile.matches && isVideo(current) && !adjusted) return;
   if (!adjusted && typeof media.captureStream !== "function") return;
   let stream;
+  let context;
   try {
-    const context = adjusted ? volumeContext : (waveformContext ??= new AudioContext());
-    const analyser = context.createAnalyser();
-    analyser.fftSize = 2048;
-    analyser.smoothingTimeConstant = .35;
-    analyser.minDecibels = -85;
-    analyser.maxDecibels = -23;
     if (!adjusted) {
       stream = media.captureStream();
       for (const track of stream.getVideoTracks()) track.stop();
@@ -435,6 +436,12 @@ function startWaveform() {
       for (const track of stream.getTracks()) track.stop();
       return;
     }
+    context = adjusted ? volumeContext : (waveformContext ??= new AudioContext());
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = .35;
+    analyser.minDecibels = -85;
+    analyser.maxDecibels = -23;
     const source = adjusted ? volumeGain : context.createMediaStreamSource(new MediaStream(audioTracks));
     source.connect(analyser);
     if (!adjusted) context.resume().catch(() => {});
@@ -448,6 +455,10 @@ function startWaveform() {
     return { source, analyser, stream, context, bins, data: new Uint8Array(analyser.frequencyBinCount) };
   } catch {
     for (const track of stream?.getTracks() ?? []) track.stop();
+    if (!adjusted && context) {
+      context.close().catch(() => {});
+      if (waveformContext === context) waveformContext = undefined;
+    }
   }
 }
 
@@ -535,7 +546,7 @@ function updateWaveform() {
     return;
   }
   waveformRiseAt = performance.now();
-  waveformTimer = setInterval(updateSpectrum, 40);
+  waveformTimer = setInterval(updateSpectrum, mobile.matches ? 60 : 40);
   updateSpectrum();
 }
 
@@ -549,6 +560,7 @@ function syncLayout() {
   clipLibraryDuringRipples();
   scheduleVideoLayout();
   updateWaveform();
+  observeMissingThumbnails();
 }
 
 function showView(view) {
@@ -687,6 +699,50 @@ function videoAudioType(track) {
   if (desktopPlayback || !isVideo(track) || audioUnsupportedVideos.has(track)) return "";
   const mime = track.format === "webm" ? "audio/webm" : "audio/mp4";
   return audio.canPlayType(mime) ? mime : "";
+}
+
+function switchVideoPlayback(background) {
+  if (!isVideo(current) || desktopPlayback || playbackPageLeaving) return false;
+  const audioType = background ? videoAudioType(current) : "";
+  const next = audioType ? audio : video;
+  if (media === next) return false;
+  // Release the old decoder before opening the other media element. Never
+  // decode the same MP4 for picture and audio simultaneously.
+  const previous = media;
+  const shouldPlay = !previous.ended && (playbackRequested || !previous.paused);
+  const position = resumePosition ?? (previous.ended ? 0 : previous.currentTime);
+  const segmentStart = videoHandoffSegment?.start ?? playSegmentStart;
+  videoHandoffSegment = shouldPlay && segmentStart !== null ? { start: segmentStart, position } : null;
+  const previousUrl = objectUrl;
+  ++playRequest;
+  stopWaveform();
+  media = next;
+  previous.pause();
+  previous.removeAttribute("src");
+  previous.load();
+  if (previousUrl) URL.revokeObjectURL(previousUrl);
+  resumePosition = position;
+  backgroundAdvance = null;
+  const source = audioType ? current.blob.slice(0, current.blob.size, audioType) : current.blob;
+  objectUrl = URL.createObjectURL(source);
+  video.muted = false;
+  media.playbackRate = 1;
+  media.src = objectUrl;
+  applyTrackVolume();
+  if (shouldPlay) {
+    if (document.hidden) backgroundAdvance = { track: current, checking: false };
+    play(true);
+  }
+  updatePlayback();
+  updateTime();
+  rememberPlayback();
+  return true;
+}
+
+function recoverVideoAudio() {
+  if (!isVideo(current) || media !== audio) return false;
+  audioUnsupportedVideos.add(current);
+  return switchVideoPlayback(false);
 }
 
 function readMediaMetadata(track, includeArtwork = true) {
@@ -835,7 +891,7 @@ async function showTrackThumbnail(thumbnail) {
 
 const queueThumbnailObserver = "IntersectionObserver" in window ? new IntersectionObserver((entries) => {
   for (const entry of entries) {
-    if (!entry.isIntersecting) continue;
+    if (!entry.isIntersecting || document.hidden || player.inert || queuePanel.inert) continue;
     queueThumbnailObserver.unobserve(entry.target);
     showTrackThumbnail(entry.target);
   }
@@ -1121,12 +1177,15 @@ function updateSelection(anchorQueue = false) {
 async function play(useNativeAudio = false) {
   startupResume.hidden = true;
   playbackTracking = true;
+  playbackRequested = true;
+  thumbnailDecode?.controller.abort();
   const request = ++playRequest;
   tellPlayer("");
   let audioStartTimeout;
   let volumeStartFailed = false;
   try {
-    if (!useNativeAudio && !desktopPlayback && !document.hidden && media === audio && prepareAdjustedAudio()) {
+    if (!useNativeAudio && !desktopPlayback && !document.hidden && media === audio &&
+        !isVideo(current) && prepareAdjustedAudio()) {
       switchAudioElement(adjustedAudio);
       applyTrackVolume();
     }
@@ -1143,7 +1202,6 @@ async function play(useNativeAudio = false) {
       throw error;
     }) : undefined;
     const started = media.play();
-    syncCompanionVideo();
     await Promise.all([started, volumeReady]);
     if (request === playRequest) {
       if (usingGraph && volumeContext.state !== "running") throw new Error("Web Audio is not running");
@@ -1151,16 +1209,7 @@ async function play(useNativeAudio = false) {
     }
   } catch (error) {
     if (request !== playRequest) return;
-    if (companionVideoUrl && media.error) {
-      const track = current;
-      const position = resumePosition ?? media.currentTime;
-      const recorded = recordedCurrent;
-      audioUnsupportedVideos.add(track);
-      loadTrack(track, position);
-      recordedCurrent = recorded;
-      updateSelection();
-      return play();
-    }
+    if ((media.error || error.name === "NotSupportedError") && recoverVideoAudio()) return;
     if (backgroundAdvance?.track === current && document.hidden && error.name === "NotAllowedError") {
       setMediaSessionActive(false);
       updatePlayback();
@@ -1170,6 +1219,8 @@ async function play(useNativeAudio = false) {
       switchAudioElement(audio);
       return play(true);
     }
+    playbackRequested = false;
+    observeMissingThumbnails();
     tellPlayer(error.name === "NotAllowedError"
       ? "再生ボタンを押して再生を始めてください。"
       : playbackError());
@@ -1198,6 +1249,11 @@ function clearArtwork() {
 function setBackdrop(image, track) {
   const previous = backdrop;
   backdrop = null;
+  for (const layer of get("player-backdrop").querySelectorAll("img")) {
+    if (layer === previous) continue;
+    URL.revokeObjectURL(layer.src);
+    layer.remove();
+  }
   if (previous) {
     previous.classList.remove("visible");
     setTimeout(() => {
@@ -1230,14 +1286,18 @@ function clearSource(nextIsVideo = false, keepAudioSource = false) {
   stopWaveform();
   for (const waveform of [miniWaveform, queueWaveform]) drawWaveform(waveform, false);
   miniVideo.hidden = true;
+  clearTimeout(miniVideoFrame);
+  miniVideoFrame = 0;
   miniVideoTime = -Infinity;
   ++playRequest;
+  playbackRequested = false;
   backgroundAdvance = null;
   seekDrag = null;
   resumePosition = null;
   playSegmentStart = null;
+  videoHandoffSegment = null;
   if (!keepAudioSource) media.pause();
-  if (media === video || companionVideoUrl) {
+  if (isVideo(current)) {
     if (!nextIsVideo) closeVideoExpanded();
     clearVideoTaps();
   }
@@ -1246,14 +1306,6 @@ function clearSource(nextIsVideo = false, keepAudioSource = false) {
     media.load();
     if (objectUrl) URL.revokeObjectURL(objectUrl);
     objectUrl = null;
-  }
-  if (companionVideoUrl) {
-    video.pause();
-    video.removeAttribute("src");
-    video.load();
-    URL.revokeObjectURL(companionVideoUrl);
-    companionVideoUrl = null;
-    companionDriftSince = null;
   }
   video.removeAttribute("poster");
   videoPoster.hidden = true;
@@ -1403,8 +1455,8 @@ function selectTrack(track, followQueue = false, scope, query = "", automatic = 
 function loadTrack(track, position = null, automatic = false) {
   if (track !== current) startupResume.hidden = true;
   const videoTrack = isVideo(track);
-  const audioType = videoAudioType(track);
-  const nextMedia = videoTrack && !audioType ? video
+  const audioType = document.hidden ? videoAudioType(track) : "";
+  const nextMedia = videoTrack ? (audioType ? audio : video)
     : !desktopPlayback && volumeContext?.state === "running" ? adjustedAudio : audio;
   const keepAudioSource = automatic && media !== video && nextMedia === media && Boolean(objectUrl);
   const previousUrl = keepAudioSource ? objectUrl : null;
@@ -1415,12 +1467,9 @@ function loadTrack(track, position = null, automatic = false) {
   applyTrackVolume();
   recordedCurrent = false;
   resumePosition = position;
-  video.muted = Boolean(audioType);
-  // Start the audio element on the first tap so it can continue when iOS hides the video.
-  if (audioType) {
-    companionVideoUrl = URL.createObjectURL(track.blob);
-    video.src = companionVideoUrl;
-  }
+  video.muted = false;
+  media.playbackRate = 1;
+  if (videoTrack && volumeContext?.state === "running") volumeContext.suspend().catch(() => {});
   const source = audioType ? track.blob.slice(0, track.blob.size, audioType) : track.blob;
   objectUrl = URL.createObjectURL(source);
   media.src = objectUrl;
@@ -1428,42 +1477,6 @@ function loadTrack(track, position = null, automatic = false) {
   if (!automatic) showArtwork(track);
 }
 
-function alignCompanionVideo(force = false) {
-  if (!companionVideoUrl || document.hidden || video.readyState < 1 || media.seeking || (video.seeking && !force)) return;
-  const time = Math.min(resumePosition ?? media.currentTime, video.duration || Infinity);
-  const drift = time - video.currentTime;
-  const distance = Math.abs(drift);
-  const rate = media.playbackRate;
-  if (!force) {
-    if (media.paused || media.ended || video.paused) return;
-    // WebKit can report audio and video clocks at different intervals. Let a large gap persist before seeking.
-    const now = performance.now();
-    if (distance >= .75) companionDriftSince ??= now;
-    else companionDriftSince = null;
-    if (companionDriftSince === null || now - companionDriftSince < 900) {
-      const tolerance = video.playbackRate === rate ? .2 : .09;
-      const adjustedRate = distance > tolerance ? rate * (1 + Math.sign(drift) * .04) : rate;
-      if (video.playbackRate !== adjustedRate) video.playbackRate = adjustedRate;
-      return;
-    }
-  }
-  companionDriftSince = null;
-  if (video.playbackRate !== rate) video.playbackRate = rate;
-  if (distance > .06) video.currentTime = time;
-}
-
-function syncCompanionVideo(force = false) {
-  if (!companionVideoUrl) return;
-  if (document.hidden) {
-    companionDriftSince = null;
-    video.pause();
-    return;
-  }
-  const shouldPlay = !media.paused && !media.ended && !media.error && !media.seeking;
-  if (!shouldPlay) video.pause();
-  alignCompanionVideo(force || video.paused);
-  if (shouldPlay && video.paused) video.play().catch(() => {});
-}
 function move(offset, automatic = false) {
   if (!current) return false;
   const track = offset < 0 ? queue.back(current) : queue.forward(current);
@@ -1476,7 +1489,7 @@ function advanceAfterEnd() {
   if (playbackPageLeaving || !current || !media.ended) return false;
   updatePlayCount();
   if (!move(1, true)) {
-    syncCompanionVideo();
+    playbackRequested = false;
     setMediaSessionActive(false);
     updatePlayback();
     rememberPlayback();
@@ -1517,16 +1530,22 @@ function hidePlaybackUntilReturn() {
 function refreshPlaybackOnReturn() {
   if (playbackPageLeaving || document.hidden) return;
   if (media === adjustedAudio && !media.paused && !media.ended && volumeContext.state === "suspended") play();
-  resumeAudioOnReturn();
-  if (media === audio && !media.paused && !media.ended && volumeGain) {
+  if (isVideo(current) && media === audio) {
+    if (media.ended && queue.hasNext) advanceAfterEnd();
+    if (isVideo(current) && media === audio) switchVideoPlayback(false);
+  } else if (isVideo(current) && media === video && backgroundAdvance?.track === current &&
+      playbackRequested && media.paused && !media.ended) {
+    backgroundAdvance = null;
+    play(true);
+  } else resumeAudioOnReturn();
+  if (media === audio && !isVideo(current) && !media.paused && !media.ended && volumeGain) {
     const request = playRequest;
     // Keep native audio going until Web Audio can take over on return.
     volumeContext.resume().then(() => {
       if (request === playRequest && !document.hidden && media === audio &&
-          !media.paused && !media.ended && volumeContext.state === "running") play();
+           !isVideo(current) && !media.paused && !media.ended && volumeContext.state === "running") play();
     }).catch(() => {});
   }
-  syncCompanionVideo();
   updateTime();
   if (playbackReturnFrame || !document.body.hasAttribute("data-playback-restoring")) return;
 
@@ -1546,7 +1565,6 @@ function refreshPlaybackOnReturn() {
     cancelAnimationFrame(videoLayoutFrame);
     updateVideoLayout();
     document.body.removeAttribute("data-playback-restoring");
-    syncCompanionVideo();
   }
   // Let media callbacks queued during suspension update the track before the first reveal.
   playbackReturnFrame = requestAnimationFrame(() => { playbackReturnFrame = requestAnimationFrame(reveal); });
@@ -1567,14 +1585,15 @@ function restartTrackPlayback() {
   recordedCurrent = false;
   playCounted = false;
   playSegmentStart = null;
+  videoHandoffSegment = null;
   media.currentTime = 0;
 }
 
 function pause() {
   ++playRequest;
+  playbackRequested = false;
   backgroundAdvance = null;
   media.pause();
-  syncCompanionVideo();
 }
 
 function tellLibrary(message) {
@@ -1628,7 +1647,7 @@ function rememberPlayback(clearUnavailable = false) {
     localStorage.setItem(playbackKey, JSON.stringify({
       id: current.id, query: playbackQuery, scope: ids(queue.scope),
       previous: ids(queue.previous), upcoming: ids(queue.upcoming),
-      shuffled: queue.shuffled, repeat: queue.repeat, queueOrderVersion: 1,
+      shuffled: queue.shuffled, repeat: queue.repeat, queueOrderVersion: 2,
       position, recorded: recordedCurrent, counted: playCounted && !media.ended,
     }));
     lastCheckpoint = performance.now();
@@ -1659,7 +1678,11 @@ function restorePlayback(saved) {
     queue.previous = resolve(state.previous);
     queue.upcoming = resolve(state.upcoming);
     if (scope.length) playbackFolder = scope[0].folder ?? null;
-    if (queue.shuffled && state.queueOrderVersion !== 1) restoreLegacyShuffleOrder();
+    if (queue.shuffled && state.queueOrderVersion !== 2) {
+      // Start a complete folder round once for checkpoints made with the old
+      // suffix-only shuffle behavior. New checkpoints keep their exact order.
+      queue.shuffleScope(track);
+    }
   } else {
     const available = scope.includes(track) ? scope : matchingTracks(playbackFolder?.tracks ?? rootTracks(), playbackQuery);
     queue.start(available.includes(track) ? available : [track], track);
@@ -1672,22 +1695,6 @@ function restorePlayback(saved) {
   playbackTracking = true;
   rememberPlayback(true);
   return track;
-}
-
-function restoreLegacyShuffleOrder() {
-  // Older checkpoints may have an enabled shuffle flag with an unshuffled queue.
-  // Repair that specific case once, keeping the saved set of upcoming tracks.
-  const original = queue.upcoming.slice();
-  if (original.length < 2) return;
-  const order = new Map(queue.scope.map((track, index) => [track, index]));
-  const sorted = original.every((track, index) =>
-    order.has(track) && (!index || order.get(original[index - 1]) < order.get(track)));
-  if (!sorted) return;
-  queue.shuffleUpcoming();
-  if (queue.upcoming.every((track, index) => track === original[index])) {
-    const other = 1 + Math.floor(Math.random() * (original.length - 1));
-    [queue.upcoming[0], queue.upcoming[other]] = [queue.upcoming[other], queue.upcoming[0]];
-  }
 }
 
 function applyResumePosition() {
@@ -2239,9 +2246,15 @@ function updatePlaybackStats(track, update) {
 }
 
 function startPlaySegment() {
-  if (current && playSegmentStart === null && !media.paused && !media.seeking && !media.ended) {
-    playSegmentStart = media.currentTime;
+  if (!current || media.paused || media.seeking || media.ended) return;
+  if (videoHandoffSegment) {
+    if (resumePosition !== null) return;
+    if (Math.abs(media.currentTime - videoHandoffSegment.position) < 1) {
+      playSegmentStart = videoHandoffSegment.start;
+    }
+    videoHandoffSegment = null;
   }
+  if (playSegmentStart === null) playSegmentStart = media.currentTime;
 }
 
 function updatePlayCount() {
@@ -2254,9 +2267,14 @@ function updatePlayCount() {
 
 function loadTrackPreview(track) {
   track.previewReady = false;
-  const preview = previewQueue.then(() => tracks.includes(track) ? decodeTrackPreview(track) : undefined)
+  const preview = previewQueue.then(() => {
+    if (!tracks.includes(track)) return;
+    if (document.hidden) track.previewDeferred = true;
+    else return decodeTrackPreview(track);
+  })
     .finally(() => {
       track.previewReady = true;
+      if (track.previewDeferred && track.preview === preview) track.preview = null;
       scheduleThumbnailCleanup();
     });
   previewQueue = preview;
@@ -2264,30 +2282,79 @@ function loadTrackPreview(track) {
 }
 
 function cacheTrackThumbnail(track, thumbnail) {
-  track.thumbnail = URL.createObjectURL(thumbnail);
+  track.thumbnail ??= URL.createObjectURL(thumbnail);
   track.thumbnailOrder = ++thumbnailOrder;
 }
 
 function scheduleThumbnailCleanup() {
-  clearTimeout(thumbnailCleanupTimer);
+  if (thumbnailCleanupTimer) return;
   thumbnailCleanupTimer = setTimeout(() => {
-    const recentLimit = 24;
-    const cached = tracks.filter((track) => track.thumbnail);
-    if (cached.length <= recentLimit) return;
-    const displayed = new Set(Array.from(document.images, (image) => image.getAttribute("src")));
-    const unused = cached.filter((track) => track !== current && !displayed.has(track.thumbnail));
-    unused.sort((first, second) => second.thumbnailOrder - first.thumbnailOrder);
-    // The source cover and saved media remain available to regenerate a list thumbnail as needed.
-    for (const track of unused.slice(recentLimit)) {
-      URL.revokeObjectURL(track.thumbnail);
-      track.thumbnail = null;
-      track.preview = null;
+    thumbnailCleanupTimer = undefined;
+    trimThumbnailCache();
+  }, 700);
+}
+
+library.addEventListener("scroll", scheduleThumbnailCleanup, { passive: true });
+queuePanel.addEventListener("scroll", scheduleThumbnailCleanup, { passive: true });
+window.addEventListener("scroll", scheduleThumbnailCleanup, { passive: true });
+
+function trimThumbnailCache() {
+  const cached = tracks.filter((track) => track.thumbnail);
+  const limit = document.hidden ? 0 : mobile.matches ? 24 : 48;
+  if (cached.length <= limit) {
+    observeMissingThumbnails();
+    return;
+  }
+  const imagesByUrl = new Map(cached.map((track) => [track.thumbnail, []]));
+  const nearViewport = new Set();
+  for (const image of document.querySelectorAll("#library img[src], #queue-panel img[src]")) {
+    const url = image.getAttribute("src");
+    if (!imagesByUrl.has(url)) continue;
+    imagesByUrl.get(url).push(image);
+    const container = image.closest("#library") ? library : queuePanel;
+    if (document.hidden || container.inert || (container === queuePanel && player.inert)) continue;
+    const bounds = image.getBoundingClientRect();
+    const area = container.getBoundingClientRect();
+    if (bounds.bottom >= Math.max(0, area.top) - 80 &&
+        bounds.top <= Math.min(innerHeight, area.bottom) + 80) nearViewport.add(url);
+  }
+  const unused = cached.filter((track) => track !== current && !nearViewport.has(track.thumbnail));
+  unused.sort((first, second) => first.thumbnailOrder - second.thumbnailOrder);
+  for (const track of unused.slice(0, Math.max(0, cached.length - limit))) {
+    for (const image of imagesByUrl.get(track.thumbnail)) {
+      image.removeAttribute("src");
+      image.hidden = true;
     }
-  }, 1200);
+    URL.revokeObjectURL(track.thumbnail);
+    track.thumbnail = null;
+    track.preview = null;
+  }
+  observeMissingThumbnails();
+}
+
+function observeMissingThumbnails() {
+  if (document.hidden) return;
+  const targets = [
+    ...(!library.inert ? library.querySelectorAll("#tracks li, .folder-icon") : []),
+    ...(!player.inert && !queuePanel.inert ? queuePanel.querySelectorAll(".queue-track .thumb") : []),
+  ];
+  for (const target of targets) {
+    if (!target.track || target.track.thumbnail || target.track.preview) continue;
+    if (target.track.previewDeferred && target.track === current && isVideo(current) &&
+        !current.videoThumbnail && (media !== video || video.readyState < 2)) continue;
+    if (target.track.previewDeferred && playbackRequested && target.track !== current &&
+        isVideo(target.track) && !target.track.videoThumbnail) continue;
+    const observer = target.closest("#library") ? thumbnailObserver : queueThumbnailObserver;
+    if (observer) {
+      observer.unobserve(target);
+      observer.observe(target);
+    }
+  }
 }
 
 async function decodeTrackPreview(track) {
   try {
+    track.previewDeferred = false;
     const metadata = await readMediaMetadata(track);
     updateTrackMetadata(track, metadata);
     const cover = track.edits?.cover ?? track.sourceCover ?? (isVideo(track) ? await getVideoThumbnail(track) : metadata.artwork);
@@ -2309,8 +2376,10 @@ async function decodeTrackPreview(track) {
       context.drawImage(image, (image.naturalWidth - side) / 2, (image.naturalHeight - side) / 2,
         side, side, 0, 0, 96, 96);
       const thumbnail = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", .83));
+      canvas.width = canvas.height = 0;
       if (thumbnail && tracks.includes(track)) cacheTrackThumbnail(track, thumbnail);
     } finally {
+      image.removeAttribute("src");
       URL.revokeObjectURL(url);
     }
   } catch {
@@ -2321,8 +2390,18 @@ async function decodeTrackPreview(track) {
 
 function getVideoThumbnail(track) {
   if (track.videoThumbnail) return track.videoThumbnail;
-  track.videoThumbnailRequest ??= readVideoThumbnail(track.blob).then((thumbnail) => {
+  if (track.videoThumbnailRequest) return track.videoThumbnailRequest;
+  const activeVideo = track === current && media === video && video.readyState >= 2;
+  if (document.hidden || (!activeVideo && (playbackRequested || thumbnailDecode || track === current))) {
+    track.previewDeferred = true;
+    return null;
+  }
+  const controller = new AbortController();
+  if (!activeVideo) thumbnailDecode = { track, controller };
+  const source = activeVideo ? captureVideoThumbnail(video) : readVideoThumbnail(track.blob, undefined, controller.signal);
+  track.videoThumbnailRequest = source.then((thumbnail) => {
     if (!thumbnail || !tracks.includes(track)) return null;
+    track.previewDeferred = false;
     track.videoThumbnail = thumbnail;
     if (track.id !== undefined && track.busy !== "delete" && database) {
       trackStore.updateDetails(database, track.id, (details) => {
@@ -2330,7 +2409,13 @@ function getVideoThumbnail(track) {
       }).catch(() => {});
     }
     return thumbnail;
-  }).catch(() => null);
+  }).catch(() => null).finally(() => {
+    if (thumbnailDecode?.controller === controller) thumbnailDecode = null;
+    if (controller.signal.aborted) {
+      track.previewDeferred = true;
+      track.videoThumbnailRequest = null;
+    }
+  });
   return track.videoThumbnailRequest;
 }
 
@@ -2359,7 +2444,7 @@ function prepareTrackRow(row) {
 
 const thumbnailObserver = "IntersectionObserver" in window ? new IntersectionObserver((entries) => {
   for (const entry of entries) {
-    if (!entry.isIntersecting) continue;
+    if (!entry.isIntersecting || document.hidden || library.inert) continue;
     thumbnailObserver.unobserve(entry.target);
     if (entry.target.classList.contains("folder-icon")) showTrackThumbnail(entry.target);
     else prepareTrackRow(entry.target);
@@ -2939,7 +3024,8 @@ async function reviewSelectedFiles(event) {
   for (const [index, track] of added.entries()) {
     if (pendingImport !== review || !importReview.open) return;
     const metadata = await (["mp4", "m4v", "mov"].includes(track.format) ? readMp4Metadata(track.blob) : readMediaMetadata(track)).catch(() => null);
-    const cover = isVideo(track) ? await readVideoThumbnail(track.blob, metadata?.artwork ?? null).catch(() => null) : metadata?.artwork;
+    const cover = isVideo(track) && !playbackRequested
+      ? await readVideoThumbnail(track.blob, metadata?.artwork ?? null).catch(() => null) : metadata?.artwork;
     if (pendingImport !== review || !importReview.open) return;
     if (isVideo(track)) track.videoThumbnail = cover;
     const row = review.rows[index];
@@ -3262,7 +3348,7 @@ queueCurrent.addEventListener("click", () => {
   queueToggle.focus({ preventScroll: true });
 });
 shuffleToggle.addEventListener("click", () => {
-  queue.toggleShuffle();
+  queue.toggleShuffle(current);
   updateSelection();
 });
 repeatToggle.addEventListener("click", () => {
@@ -3867,7 +3953,7 @@ function paintVideoFrame(context) {
 }
 
 function paintMiniVideo() {
-  cancelAnimationFrame(miniVideoFrame);
+  clearTimeout(miniVideoFrame);
   miniVideoFrame = 0;
   const slot = !miniPlayer.inert && mobile.matches ? miniVideoSlot
     : !player.inert && player.dataset.queue === "true" ? queueVideoSlot : null;
@@ -3881,7 +3967,8 @@ function paintMiniVideo() {
   if (miniVideo.parentElement !== slot) slot.append(miniVideo);
   const time = video.currentTime;
   const now = performance.now();
-  if (miniVideo.hidden || (time !== miniVideoTime && (video.paused || now - miniVideoDrawTime >= 30))) {
+  const frameInterval = mobile.matches && !morphVideoPreview ? 67 : 33;
+  if (miniVideo.hidden || (time !== miniVideoTime && (video.paused || now - miniVideoDrawTime >= frameInterval - 2))) {
     miniVideo.hidden = !paintVideoFrame(miniVideoContext);
     if (!miniVideo.hidden) {
       miniVideoTime = time;
@@ -3889,7 +3976,7 @@ function paintMiniVideo() {
       if (morphVideoPreview?.track === current) paintVideoFrame(morphVideoPreview.context);
     }
   }
-  if (!video.paused) miniVideoFrame = requestAnimationFrame(paintMiniVideo);
+  if (!video.paused) miniVideoFrame = setTimeout(paintMiniVideo, frameInterval);
 }
 
 function updateVideoLayout() {
@@ -4019,7 +4106,15 @@ for (const event of ["loadedmetadata", "loadeddata", "resize", "seeked", "emptie
     scheduleVideoLayout();
   });
 }
-video.addEventListener("loadedmetadata", () => alignCompanionVideo(true));
+video.addEventListener("loadeddata", async () => {
+  const track = current;
+  if (!isVideo(track) || media !== video || track.videoThumbnail || track.edits?.cover || track.sourceCover) return;
+  const thumbnail = await getVideoThumbnail(track);
+  if (thumbnail && current === track) {
+    showArtwork(track);
+    observeMissingThumbnails();
+  }
+});
 
 const videoDoubleTapTime = 350;
 
@@ -4098,7 +4193,6 @@ function onActiveMedia(event, handler) {
 onActiveMedia("loadedmetadata", () => {
   applyResumePosition();
   rememberTrackDuration(current, media.duration);
-  alignCompanionVideo(true);
 });
 for (const event of ["loadedmetadata", "durationchange", "timeupdate", "seeked"]) {
   onActiveMedia(event, updateTime);
@@ -4108,30 +4202,29 @@ for (const event of ["play", "playing", "pause"]) {
     if (event === "pause") {
       updatePlayCount();
       if (media !== video && advanceAfterEnd()) return;
+      if (document.hidden && media === video && playbackRequested && videoAudioType(current)) {
+        if (switchVideoPlayback(true)) return;
+      }
+      if (media.paused && !media.ended && !media.error) playbackRequested = false;
+      if (!playbackRequested) observeMissingThumbnails();
     } else startPlaySegment();
-    syncCompanionVideo();
     updatePlayback();
   });
 }
-onActiveMedia("waiting", () => { if (companionVideoUrl) video.pause(); });
 onActiveMedia("emptied", () => { playSegmentStart = null; });
-onActiveMedia("seeking", () => {
-  playSegmentStart = null;
-  companionDriftSince = null;
-});
+onActiveMedia("seeking", () => { playSegmentStart = null; });
 onActiveMedia("seeked", startPlaySegment);
-onActiveMedia("seeked", () => syncCompanionVideo(true));
 onActiveMedia("seeked", updatePlayback);
 onActiveMedia("seeked", () => rememberPlayback());
 onActiveMedia("pause", () => rememberPlayback());
 onActiveMedia("timeupdate", () => {
   updatePlayCount();
   if (backgroundAdvance && !media.paused && media.currentTime > .05) backgroundAdvance = null;
-  alignCompanionVideo();
   if (!media.paused && performance.now() - lastCheckpoint >= 2000) rememberPlayback();
 });
 onActiveMedia("playing", () => {
   if (playbackPageLeaving || !current || media.paused || media.ended || media.error) return;
+  playbackRequested = true;
   setMediaSessionActive(true);
   if (recordedCurrent) {
     rememberPlayback();
@@ -4148,7 +4241,8 @@ onActiveMedia("playing", () => {
 onActiveMedia("ended", advanceAfterEnd);
 onActiveMedia("error", () => {
   if (!current || !media.error) return;
-  syncCompanionVideo();
+  if (recoverVideoAudio()) return;
+  playbackRequested = false;
   setMediaSessionActive(false);
   tellPlayer(playbackError());
   updatePlayback();
@@ -4160,8 +4254,16 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     clearWakeRipples();
     hidePlaybackUntilReturn();
-    syncCompanionVideo();
-  } else refreshPlaybackOnReturn();
+    thumbnailDecode?.controller.abort();
+    if (media === video && playbackRequested && !media.ended && videoAudioType(current)) {
+      switchVideoPlayback(true);
+    }
+    paintMiniVideo();
+    trimThumbnailCache();
+  } else {
+    refreshPlaybackOnReturn();
+    observeMissingThumbnails();
+  }
 });
 window.addEventListener("pageshow", (event) => {
   playbackPageLeaving = false;

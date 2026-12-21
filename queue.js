@@ -12,9 +12,13 @@ class PlaybackQueue {
   start(tracks, track) {
     this.scope = tracks.slice();
     const index = tracks.indexOf(track);
-    this.previous = tracks.slice(0, index);
-    this.upcoming = tracks.slice(index + 1);
-    if (this.shuffled) this.shuffleUpcoming();
+    if (this.shuffled) {
+      this.previous = [];
+      this.shuffleScope(track);
+    } else {
+      this.previous = tracks.slice(0, index);
+      this.upcoming = tracks.slice(index + 1);
+    }
   }
 
   updateScope(tracks) {
@@ -35,10 +39,15 @@ class PlaybackQueue {
     }
   }
 
-  toggleShuffle() {
+  shuffleScope(current) {
+    this.upcoming = this.scope.filter((track) => track !== current);
+    this.shuffleUpcoming();
+  }
+
+  toggleShuffle(current) {
     this.shuffled = !this.shuffled;
     if (this.shuffled) {
-      this.shuffleUpcoming();
+      this.shuffleScope(current);
     } else {
       const originalOrder = new Map(this.scope.map((track, index) => [track, index]));
       this.upcoming.sort((first, second) => originalOrder.get(first) - originalOrder.get(second));
@@ -76,6 +85,11 @@ class PlaybackQueue {
   back(current) {
     const track = this.previous.pop();
     if (!track) return null;
+    if (this.shuffled) {
+      // A newly shuffled round may include tracks from the old queue.
+      this.skip(track);
+      this.skip(current);
+    }
     this.upcoming.unshift(current);
     return track;
   }
@@ -88,6 +102,9 @@ class PlaybackQueue {
       return;
     }
     const traversed = this.previous.splice(index);
+    if (this.shuffled) {
+      for (const entry of [...traversed, current]) this.skip(entry);
+    }
     this.upcoming.unshift(...traversed.slice(1), current);
   }
 
